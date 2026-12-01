@@ -39,7 +39,7 @@ use futures::TryStreamExt;
 use query::QueryEngineRef;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-    FLOW_RETURN_REGION_SEQ,
+    FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY, FLOW_RETURN_REGION_SEQ,
 };
 use query::query_engine::DefaultSerializer;
 use session::context::QueryContextRef;
@@ -54,7 +54,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::Instant;
 
 use crate::batching_mode::BatchingModeOptions;
-use crate::batching_mode::checkpoint::checkpoint_mode_label;
+use crate::batching_mode::checkpoint::{FlowQueryFallbackReason, checkpoint_mode_label};
 use crate::batching_mode::eval_schedule::{EvalSchedule, select_due_scheduled_times};
 use crate::batching_mode::frontend_client::{FrontendClient, PeerDesc};
 use crate::batching_mode::state::{
@@ -869,6 +869,9 @@ impl BatchingTask {
             (FLOW_RETURN_REGION_SEQ, "true"),
             (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE),
             (FLOW_INCREMENTAL_AFTER_SEQS, lower_json.as_str()),
+            // This query only discovers the windows a stale cursor can no longer explain; it
+            // does not need row-level sequence exactness.
+            (FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY),
         ];
         let mut peer_desc = None;
         let result = frontend_client
@@ -1220,9 +1223,24 @@ impl BatchingTask {
         };
 
         if let Err(err) = &res {
+            let reason = Self::query_failure_reason(err, coverage);
+            if matches!(reason, FlowQueryFallbackReason::ExactReadRefused) {
+                warn!(
+                    "Flow {flow_id} refused this round's exact read, so the windows it dispatched \
+                     are recomputed without a cursor: {}",
+                    Self::exact_read_refusal_detail(err).unwrap_or_else(|| err.to_string())
+                );
+                if self.config.exact_sequence_range_required {
+                    // This flow is configured to require exact reads: surface the refusal instead
+                    // of degrading the round to a full snapshot.
+                    return res.map(|_| None);
+                }
+                // The failure transition below leaves incremental mode and the outer handler
+                // returns the windows this round dispatched, so the recompute reads them without
+                // the cursor that was refused and advances past the file that refused it.
+            }
             let decision = {
                 let mut state = self.state.write().unwrap();
-                let reason = Self::query_failure_reason(err, coverage);
                 Self::apply_query_failure_to_state(&mut state, elapsed, coverage, reason)
             };
             if let Some(decision) = decision {

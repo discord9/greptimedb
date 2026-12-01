@@ -23,7 +23,7 @@ use catalog::memory::MemoryCatalogManager;
 use catalog::{DeregisterTableRequest, RegisterTableRequest};
 use client::OutputWithMetrics;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
 use common_error::mock::MockError;
 use common_error::status_code::StatusCode;
 use common_query::Output;
@@ -39,10 +39,12 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
-    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_READ_ROW_SEQUENCE, FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_FENCED, FLOW_SCHEDULED_TIME_MILLIS,
+    FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
+use store_api::storage::CursorShard;
 use substrait::substrait_proto_df::proto::Plan;
 use table::Table;
 use table::metadata::FilterPushDownType;
@@ -1449,7 +1451,10 @@ fn recovery_stream_output(
                 .into_iter()
                 .map(|(region_id, watermark)| RegionWatermarkEntry {
                     region_id,
+                    partition_expr: None,
                     watermark,
+                    // The fixture states a region-wide watermark and says nothing about which
+                    // files were visible, which is "unknown" rather than "none".
                 })
                 .collect(),
             ..Default::default()
@@ -1835,6 +1840,7 @@ fn output_with_region_watermarks(
             .into_iter()
             .map(|(region_id, watermark)| RegionWatermarkEntry {
                 region_id,
+                partition_expr: None,
                 watermark,
             })
             .collect(),
@@ -2982,6 +2988,11 @@ async fn test_sequence_range_producer_emits_capable_source_extensions() {
                 FLOW_INCREMENTAL_AFTER_SEQS,
                 serde_json::json!({"1024": 10, "2048": 20}).to_string(),
             ),
+            // A capable `sequence_range` delta is also the read that splits an adopted file into
+            // consumed and unconsumed rows, so the producer asks the scan for the physical
+            // `__sequence` column and for the substituted cut to hide the rows whose number a
+            // compaction substituted.
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
         ]
     );
 }
@@ -3017,6 +3028,72 @@ async fn test_sequence_range_producer_keeps_memtable_only_for_non_mito_source() 
                 serde_json::json!({"1024": 10}).to_string(),
             ),
         ]
+    );
+}
+
+/// A cursor the owner proved per `(region, expression slice)`: every task decision keeps reading
+/// the region projection (the least advanced slice), while the wire states the slices themselves.
+#[tokio::test]
+async fn test_per_slice_checkpoints_project_the_region_and_travel_as_slices() {
+    let (task, _) = new_test_task_engine_and_plan_with_query(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+    )
+    .await
+    .into_task_and_plan();
+
+    let shards = BTreeMap::from([(
+        1_u64,
+        vec![
+            CursorShard::new(Some(r#"{"slice":"k0 < 10"}"#.to_string()), 9),
+            CursorShard::new(Some(r#"{"slice":"k0 >= 10"}"#.to_string()), 4),
+        ],
+    )]);
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoint_shards(shards.clone());
+
+    {
+        let state = task.state.read().unwrap();
+        assert_eq!(
+            state.checkpoints(),
+            &BTreeMap::from([(1_u64, 4_u64)]),
+            "the region projection may only advance to its least advanced slice"
+        );
+        assert_eq!(state.checkpoint_shards(), &shards);
+        assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+    }
+
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+    assert!(
+        extensions.contains(&(
+            FLOW_INCREMENTAL_AFTER_SEQS,
+            query::options::encode_incremental_after_seqs(&shards).unwrap()
+        )),
+        "a proved slice cursor must travel as slices, got: {extensions:?}"
+    );
+
+    // A region-keyed proof says nothing about the slices, so the next round states the region.
+    task.state
+        .write()
+        .unwrap()
+        .advance_incremental_checkpoints_with_participation(
+            &BTreeSet::from([1_u64]),
+            HashMap::from([(1_u64, 6_u64)]),
+        );
+    {
+        let state = task.state.read().unwrap();
+        assert!(state.checkpoint_shards().is_empty());
+        assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 6_u64)]));
+    }
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+    assert!(
+        extensions.contains(&(
+            FLOW_INCREMENTAL_AFTER_SEQS,
+            serde_json::json!({"1": 6}).to_string()
+        )),
+        "a region-keyed proof must travel in the region form, got: {extensions:?}"
     );
 }
 
@@ -4706,4 +4783,344 @@ async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch()
     let state = task.state.read().unwrap();
     assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
     assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+}
+
+/// Regression: the fenced repair DML is not an incremental delta, but it must still
+/// carry `flow.repair_mode=fenced`, otherwise mito2 rejects it with `C < B` and the
+/// repair loop never terminates.
+#[tokio::test]
+async fn test_build_flow_query_extensions_marks_fenced_repair_dml() {
+    let (task, _) = new_test_task_engine_and_plan_with_query(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+    )
+    .await
+    .into_task_and_plan();
+
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+    task.state.write().unwrap().start_fenced_repair_windows(
+        BTreeMap::from([(1_u64, 10_u64)]),
+        vec![(Timestamp::new_second(0), Timestamp::new_second(10))],
+    );
+
+    // `can_advance_checkpoints == false`: exactly what a fenced repair DML gets.
+    let extensions = task
+        .build_flow_query_extensions(false, false)
+        .await
+        .unwrap();
+    assert!(
+        extensions.contains(&(FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_FENCED.to_string())),
+        "fenced repair DML must mark the repair mode, got: {extensions:?}"
+    );
+
+    // An ordinary delta (no pending repair) must not mark it.
+    task.state.write().unwrap().abandon_fenced_repair();
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+    assert!(
+        !extensions.iter().any(|(key, _)| *key == FLOW_REPAIR_MODE),
+        "ordinary deltas must not mark the repair mode, got: {extensions:?}"
+    );
+}
+
+/// Storage refusing an exact read: the status code plus the message that names the file and region
+/// it could not serve exactly.
+#[derive(Debug)]
+struct RefusedExactRead {
+    code: StatusCode,
+}
+
+impl std::fmt::Display for RefusedExactRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SEQUENCE_RANGE_UNSUPPORTED: exact sequence-range read unsupported, region: 1, \
+             min_seq: 10, max_seq: 20, reason: the file's substituted cut cannot serve an exact \
+             read, retry_hint: FALLBACK_MEMTABLE_ONLY_OR_FULL_RECOMPUTE"
+        )
+    }
+}
+
+impl std::error::Error for RefusedExactRead {}
+
+impl common_error::ext::StackError for RefusedExactRead {
+    fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
+
+    fn next(&self) -> Option<&dyn common_error::ext::StackError> {
+        None
+    }
+}
+
+impl common_error::ext::ErrorExt for RefusedExactRead {
+    fn status_code(&self) -> StatusCode {
+        self.code
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> common_error::ext::RetryHint {
+        common_error::ext::RetryHint::NonRetryable
+    }
+}
+
+/// A frontend that refuses the first `refused_rounds` exact reads and then answers with the
+/// watermarks of that round.
+struct RefusingExactReadHandler {
+    refused_rounds: usize,
+    code: StatusCode,
+    round: std::sync::atomic::AtomicUsize,
+    dispatched: std::sync::atomic::AtomicUsize,
+    incremental: std::sync::Mutex<Vec<bool>>,
+    watermarks: std::sync::Mutex<Vec<Vec<(u64, u64)>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
+    for RefusingExactReadHandler
+{
+    async fn do_query(
+        &self,
+        query: api::v1::greptime_request::Request,
+        ctx: QueryContextRef,
+    ) -> std::result::Result<Output, BoxedError> {
+        let round = self.round.fetch_add(1, Ordering::SeqCst);
+        self.incremental
+            .lock()
+            .unwrap()
+            .push(ctx.extension(FLOW_INCREMENTAL_MODE).is_some());
+        let api::v1::greptime_request::Request::Query(request) = query else {
+            panic!("a batching round must issue a query request");
+        };
+        assert!(
+            matches!(
+                request.query,
+                Some(api::v1::query_request::Query::InsertIntoPlan(_))
+            ),
+            "a batching round must be dispatched as an insert plan"
+        );
+        self.dispatched.fetch_add(1, Ordering::SeqCst);
+        if round < self.refused_rounds {
+            return Err(BoxedError::new(RefusedExactRead { code: self.code }));
+        }
+        let watermarks = self
+            .watermarks
+            .lock()
+            .unwrap()
+            .get(round)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Output::new_with_stream(Box::pin(RecoveryMetricsStream {
+            schema: Arc::new(Schema::new(vec![])),
+            batches: vec![],
+            metrics: Some(RecordBatchMetrics {
+                region_watermarks: watermarks
+                    .into_iter()
+                    .map(|(region_id, watermark)| RegionWatermarkEntry {
+                        region_id,
+                        partition_expr: None,
+                        watermark: Some(watermark),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            fail: false,
+        })))
+    }
+}
+
+fn refusing_exact_read_frontend(
+    refused_rounds: usize,
+    code: StatusCode,
+    watermarks: Vec<Vec<(u64, u64)>>,
+) -> (Arc<FrontendClient>, Arc<RefusingExactReadHandler>) {
+    let handler = Arc::new(RefusingExactReadHandler {
+        refused_rounds,
+        code,
+        round: std::sync::atomic::AtomicUsize::new(0),
+        dispatched: std::sync::atomic::AtomicUsize::new(0),
+        incremental: std::sync::Mutex::new(Vec::new()),
+        watermarks: std::sync::Mutex::new(watermarks),
+    });
+    let as_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        handler.clone();
+    (
+        Arc::new(FrontendClient::from_grpc_handler(
+            Arc::downgrade(&as_handler),
+            QueryOptions::default(),
+        )),
+        handler,
+    )
+}
+
+async fn seed_incremental_checkpoints_and_dirty(task: &BatchingTask) {
+    let mut state = task.state.write().unwrap();
+    state.advance_checkpoints(HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]));
+    state
+        .dirty_time_windows
+        .add_window(Timestamp::new_second(0), Some(Timestamp::new_second(5)));
+}
+
+/// Storage refusing an exact read is not a transient failure: the round fails without advancing,
+/// hands back the windows it dispatched and leaves incremental mode, so the next execution
+/// recomputes them without the cursor that could not serve them.
+#[tokio::test]
+async fn test_exact_read_refusal_restores_the_round_windows_without_advancing() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    seed_incremental_checkpoints_and_dirty(&task).await;
+    let (frontend, handler) = refusing_exact_read_frontend(1, StatusCode::Unsupported, vec![]);
+
+    let err = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("a refused exact read must fail the round");
+    assert_eq!(StatusCode::Unsupported, err.status_code());
+    assert_eq!(1, handler.dispatched.load(Ordering::SeqCst));
+    assert_eq!(&vec![true], &*handler.incremental.lock().unwrap());
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
+        state.checkpoints(),
+        "a refused read must not advance the cursor it could not serve"
+    );
+    assert_eq!(
+        CheckpointMode::FullSnapshot,
+        state.checkpoint_mode(),
+        "the round must leave incremental mode for the recompute"
+    );
+    assert!(
+        !state.is_incremental_disabled(),
+        "a refusal must not permanently disable the flow: the recompute resumes incremental"
+    );
+    assert_eq!(
+        1,
+        state.dirty_time_windows.len(),
+        "the failed round must hand back the windows it dispatched"
+    );
+}
+
+/// The refusal is classified from the status code, and from the message when the status arrives
+/// wrapped; a read that never had a cursor is not a refusal.
+#[test]
+fn test_query_failure_reason_classifies_an_exact_read_refusal() {
+    let refused = |code| {
+        Err::<(), _>(BoxedError::new(RefusedExactRead { code }))
+            .context(crate::error::ExternalSnafu)
+            .unwrap_err()
+    };
+
+    assert_eq!(
+        FlowQueryFallbackReason::ExactReadRefused,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Unsupported),
+            &QueryCoverage::IncrementalDelta,
+        )
+    );
+    assert_eq!(
+        FlowQueryFallbackReason::ExactReadRefused,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Internal),
+            &QueryCoverage::IncrementalDelta,
+        ),
+        "a refusal whose status was wrapped still names itself in its message"
+    );
+    assert_eq!(
+        FlowQueryFallbackReason::QueryFailure,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Internal),
+            &QueryCoverage::ScopedBaseRepair,
+        ),
+        "a cursor-free read cannot be refused for its cursor"
+    );
+}
+
+/// A flow configured to require exact reads surfaces the refusal instead of degrading the round.
+#[tokio::test]
+async fn test_exact_read_refusal_fails_the_round_when_exact_reads_are_required() {
+    let TestTaskParts {
+        mut task,
+        query_engine,
+        ..
+    } = new_fenced_incremental_test_task().await;
+    Arc::get_mut(&mut task.config)
+        .expect("test task config should be uniquely owned")
+        .exact_sequence_range_required = true;
+    seed_incremental_checkpoints_and_dirty(&task).await;
+    let (frontend, handler) = refusing_exact_read_frontend(1, StatusCode::Unsupported, vec![]);
+
+    let err = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("a required exact read must fail the round rather than degrade");
+    assert_eq!(StatusCode::Unsupported, err.status_code());
+    assert_eq!(1, handler.dispatched.load(Ordering::SeqCst));
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        CheckpointMode::Incremental,
+        state.checkpoint_mode(),
+        "a required exact read must fail fast, not fall back"
+    );
+    assert!(
+        !state.is_incremental_disabled(),
+        "failing fast must not silently disable the flow's incremental reads"
+    );
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
+        state.checkpoints()
+    );
+    assert_eq!(
+        1,
+        state.dirty_time_windows.len(),
+        "the failed round must hand back the windows it dispatched"
+    );
+}
+
+/// The whole chain: the refusal fails the round, and the next execution recomputes the windows the
+/// refused read dispatched without a cursor and advances from the watermarks that read proved.
+#[tokio::test]
+async fn test_exact_read_refusal_recomputes_the_windows_without_a_cursor() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    seed_incremental_checkpoints_and_dirty(&task).await;
+    let (frontend, handler) = refusing_exact_read_frontend(
+        1,
+        StatusCode::Unsupported,
+        vec![Vec::new(), vec![(1, 40), (2, 50)]],
+    );
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("a refused exact read must fail the round");
+
+    let recomputed = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the recompute must complete the round")
+        .expect("the recompute must dispatch");
+    assert_eq!(
+        0, recomputed.0,
+        "a stream statement reports no affected rows"
+    );
+    assert_eq!(2, handler.dispatched.load(Ordering::SeqCst));
+    assert_eq!(
+        &vec![true, false],
+        &*handler.incremental.lock().unwrap(),
+        "the recompute must read without the incremental cursor"
+    );
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 40_u64), (2_u64, 50_u64)]),
+        state.checkpoints(),
+        "the recompute's watermarks must advance the checkpoints the refusal held back"
+    );
+    assert!(state.dirty_time_windows.is_empty());
 }
