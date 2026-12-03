@@ -17,6 +17,8 @@
 pub mod catchup;
 pub mod opener;
 pub mod options;
+#[cfg(test)]
+mod role_state_mbt_test;
 pub mod utils;
 pub(crate) mod version;
 
