@@ -740,6 +740,9 @@ impl common_meta::node_manager::Flownode for FlownodeEngine {
                     query_ctx,
                     eval_schedule,
                 };
+                self.wait_for_all_flow_recover(1)
+                    .await
+                    .map_err(to_meta_err(snafu::location!()))?;
                 let ret = self
                     .create_flow(args)
                     .await
@@ -950,17 +953,24 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use api::v1::flow::AdminArg as WireAdminArg;
+    use api::v1::flow::{CreateRequest, FlowRequest, FlowRequestHeader, flow_request};
+    use api::v1::{FlowId as ProtoFlowId, TableId as ProtoTableId, TableName as ProtoTableName};
     use catalog::memory::new_memory_catalog_manager;
     use common_base::Plugins;
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
     use common_meta::key::TableMetadataManager;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::key::flow::flow_info::FlowInfoValue;
+    use common_meta::key::table_route::TableRouteValue;
+    use common_meta::key::test_utils::new_test_table_info_with_name;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use query::options::QueryOptions;
+    use session::context::QueryContext;
     use table::table_name::TableName;
+    use tokio::sync::oneshot;
 
     use super::{
         FlownodeEngine, decode_admin_args, decode_internal_eval_schedule, serve_flow_admin,
@@ -974,6 +984,7 @@ mod tests {
     use crate::flow_admin::{
         AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
     };
+    use crate::test_utils::create_test_query_engine;
 
     async fn new_test_engine() -> FlownodeEngine {
         let kv_backend = Arc::new(MemoryKvBackend::new());
@@ -1065,6 +1076,106 @@ mod tests {
                 if reason.contains("Invalid internal eval schedule payload")
         ));
         assert!(!flow_options.contains_key(INTERNAL_EVAL_SCHEDULE_KEY));
+    }
+
+    #[tokio::test]
+    async fn test_external_create_waits_for_startup_recovery() {
+        const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+        const FLOW_ID: u64 = 9426;
+
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let table_meta = Arc::new(TableMetadataManager::new(kv_backend.clone()));
+        table_meta.init().await.unwrap();
+        let mut table_info = new_test_table_info_with_name(1, "numbers_with_ts");
+        table_info.catalog_name = "greptime".to_string();
+        table_info.schema_name = "public".to_string();
+        table_meta
+            .create_table_metadata(
+                table_info,
+                TableRouteValue::physical(vec![]),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let flow_meta = Arc::new(FlowMetadataManager::new(kv_backend));
+        let query_engine = create_test_query_engine();
+        let catalog_manager = query_engine.engine_state().catalog_manager().clone();
+        let (frontend_client, _handler) =
+            FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+        let batching = Arc::new(BatchingEngine::new(
+            Arc::new(frontend_client),
+            query_engine,
+            flow_meta.clone(),
+            table_meta,
+            catalog_manager.clone(),
+            BatchingModeOptions::default(),
+        ));
+        let engine = Arc::new(FlownodeEngine::new(
+            None,
+            batching,
+            flow_meta,
+            catalog_manager,
+            Plugins::new(),
+        ));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let recovery_engine = engine.clone();
+        let recovery = common_runtime::spawn_global(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            recovery_engine.set_done_recovering();
+        });
+        tokio::time::timeout(TEST_TIMEOUT, entered_rx)
+            .await
+            .expect("recovery task should start")
+            .unwrap();
+
+        let request = FlowRequest {
+            header: Some(FlowRequestHeader {
+                query_context: Some(QueryContext::arc().as_ref().clone().into()),
+                ..Default::default()
+            }),
+            body: Some(flow_request::Body::Create(CreateRequest {
+                flow_id: Some(ProtoFlowId { id: FLOW_ID as u32 }),
+                source_table_ids: vec![ProtoTableId { id: 1 }],
+                sink_table_name: Some(ProtoTableName {
+                    catalog_name: "greptime".into(),
+                    schema_name: "public".into(),
+                    table_name: "numbers_with_ts".into(),
+                }),
+                create_if_not_exists: true,
+                expire_after: None,
+                eval_interval: Some(api::v1::EvalInterval { seconds: 10 }),
+                comment: String::new(),
+                sql: "SELECT number, ts FROM numbers_with_ts".into(),
+                flow_options: HashMap::new(),
+                or_replace: true,
+            })),
+        };
+
+        tokio::time::timeout(
+            TEST_TIMEOUT,
+            common_meta::node_manager::Flownode::handle(engine.as_ref(), request.clone()),
+        )
+        .await
+        .expect("CREATE must refuse while recovery is held")
+        .unwrap_err();
+        assert!(!engine.is_recover_done());
+        assert!(!engine.flow_exist(FLOW_ID).await.unwrap());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, recovery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.is_recover_done());
+
+        common_meta::node_manager::Flownode::handle(engine.as_ref(), request)
+            .await
+            .unwrap();
+        assert!(engine.flow_exist(FLOW_ID).await.unwrap());
     }
 
     struct RecordingHandler {
