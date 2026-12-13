@@ -132,6 +132,18 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
     matches!(&node.expr, NativeExpr::Window { op, .. } if op.input_grid.is_some())
 }
 
+/// Whether a segment can be placed over `node`, so cutting below it keeps a scan to read.
+///
+/// A gathering node is placed above the merge; a subquery window answers per series on a grid of
+/// its own. A node that a region may only read a fragment of is placed too: the caller that had to
+/// ask for a placement for that reason has no other way to keep the scan width, and
+/// [`cut_as_segment`] still decides which of its prefixes may be cut.
+fn segmentable(node: &NativeNode) -> bool {
+    matches!(input_locality(node), InputLocality::SinglePartition)
+        || evaluated_input_window(node)
+        || !region_local_segment(node)
+}
+
 /// Whether the dist analyzer places a segment over `node` below the `MergeScan`.
 ///
 /// Mirrors the tree-shape check of the `FusedSeries` arm of `Categorizer::check_extension_plan`
@@ -644,12 +656,14 @@ fn build_evaluated_segment(
         }
     }
     if matches!(tree.root().expr, NativeExpr::Merge { .. }) {
+        // Inside a subquery the merge is on the subquery's grid, not on the caller's.
+        let publish_grid = fused_publish_grid(tree.root(), grid);
         let (plan, tags) = canonical_boundary_stages(
             Arc::clone(&promql),
             &tree,
             &inputs,
             &local_tags,
-            grid,
+            &publish_grid,
             time_index,
             &[],
             &None,
@@ -801,11 +815,7 @@ pub fn segment_tree(
     field_names: FieldNames,
     root_schema: RootSchema,
 ) -> Option<LogicalPlan> {
-    // A subquery window root may read across series even where `input_locality` reports a local
-    // tree, so it is attempted too; `cut_as_segment` admits each cut.
-    if !matches!(input_locality(tree.root()), InputLocality::SinglePartition)
-        && !evaluated_input_window(tree.root())
-    {
+    if !segmentable(tree.root()) {
         return None;
     }
     let mut current_tree = tree.clone();
@@ -815,11 +825,7 @@ pub fn segment_tree(
     let mut first_iteration = true;
     let mut changed = false;
     loop {
-        if !matches!(
-            input_locality(current_tree.root()),
-            InputLocality::SinglePartition
-        ) && !evaluated_input_window(current_tree.root())
-        {
+        if !segmentable(current_tree.root()) {
             break;
         }
         let segment = cut_segments(current_tree.root(), canonical_segmentation);
@@ -838,38 +844,37 @@ pub fn segment_tree(
             .iter()
             .map(|&index| current_source_ids.get(index).copied().flatten())
             .collect::<Vec<_>>();
+        // A cut that is a boundary of its own is segmented recursively, so its own boundaries
+        // become stages below this one.
+        let segmented_cut = |cut: &NativeNode| -> Option<(LogicalPlan, Vec<String>)> {
+            let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
+            let plan = segment_tree(
+                Arc::clone(&promql),
+                &cut_tree,
+                &current_children,
+                &current_tags,
+                bare_scans,
+                per_source,
+                grid,
+                time_index,
+                tags,
+                metric,
+                FusedOutputFormat::SeriesFrame,
+                canonical_segmentation,
+                root_kind,
+                remote_raw_boundary,
+                output_tags_of,
+                field_names,
+                root_schema,
+            )?;
+            Some((plan, output_tags_of(cut, &current_tags)?))
+        };
         for cut in &segment.cut {
             // A cut wrapping a global consumer is segmented recursively, so its inner canonical
             // boundary stays below the consumer.
             let canonical = matches!(cut.expr, NativeExpr::Merge { .. });
             let built = if first_iteration && contains_global_consumer(cut) {
-                let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
-                let plan = segment_tree(
-                    Arc::clone(&promql),
-                    &cut_tree,
-                    &current_children,
-                    &current_tags,
-                    bare_scans,
-                    per_source,
-                    grid,
-                    time_index,
-                    tags,
-                    metric,
-                    FusedOutputFormat::SeriesFrame,
-                    canonical_segmentation,
-                    root_kind,
-                    remote_raw_boundary,
-                    output_tags_of,
-                    field_names,
-                    root_schema,
-                );
-                match plan {
-                    Some(plan) => {
-                        let cut_tags = output_tags_of(cut, &current_tags)?;
-                        Some((plan, cut_tags))
-                    }
-                    None => None,
-                }
+                segmented_cut(cut)
             } else if first_iteration && !canonical && !remote_raw_boundary {
                 build_inner_segment(cut, bare_scans, per_source, grid, output_tags_of)
             } else {
@@ -893,6 +898,16 @@ pub fn segment_tree(
                     output_tags_of,
                     field_names,
                 )
+            });
+            // A canonical boundary cannot run per partition when its own prefix is a boundary: the
+            // pieces of one label set have to be collected before the window above them folds, and
+            // only that inner boundary's router collects them. Segmenting the cut gives the inner
+            // boundary the stage it needs, and the recursion ends because each level turns its own
+            // inner boundary into an input.
+            let built = built.or_else(|| {
+                (first_iteration && canonical)
+                    .then(|| segmented_cut(cut))
+                    .flatten()
             });
             let (plan, cut_tags) = built?;
             inputs.push(plan);
@@ -945,12 +960,15 @@ pub fn segment_tree(
                 child_tags[index] = source_tags.clone();
             }
         }
+        // Recursion reaches a merge inside a subquery window with the statement's grid, so the
+        // boundary binds the grid its own frames are published on.
+        let publish_grid = fused_publish_grid(parent.root(), grid);
         return canonical_boundary_stages(
             Arc::clone(&promql),
             &parent,
             &inputs,
             &child_tags,
-            grid,
+            &publish_grid,
             time_index,
             tags,
             metric,

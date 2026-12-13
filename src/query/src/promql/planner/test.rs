@@ -19715,3 +19715,81 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
         assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
 }
+
+/// TEMPORARY DIAGNOSTIC (subquery_frame_placement): reports the route each nested-subquery shape
+/// takes, so the failing gate in `segment_tree` can be located before the fix.
+#[tokio::test]
+async fn native_subquery_frame_placement_diagnose() {
+    let provider = || async {
+        build_test_table_provider_with_options(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "m".to_string())],
+            1,
+            1,
+            vec![],
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+            ConcreteDataType::float64_datatype(),
+            NATIVE_ENGINE,
+        )
+        .await
+    };
+    for query in [
+        "absent_over_time(rate(nonexistent[5m])[5m:])",
+        "days_in_month(min_over_time((idelta(m[1m]))[1m:1m]))",
+        "clamp_max(sum_over_time(acos(m)[90s:30s]),10)",
+        "absent_over_time(rate(m[5m])[5m:1m])",
+        "max_over_time(avg_over_time(m[1m:1m])[5m:10s])",
+        "max_over_time(rate(m[5m])[5m:])",
+        "sum_over_time(rate(m[5m])[1h:])",
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider().await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await;
+        match plan {
+            Ok(plan) => eprintln!("DIAG `{query}`: NATIVE\n{}", plan.display_indent()),
+            Err(error) => eprintln!("DIAG `{query}`: DECLINED {error}"),
+        }
+    }
+}
+
+/// TEMPORARY DIAGNOSTIC (subquery_frame_placement): the same six shapes over a scan that carries
+/// `__type__`/`__unit__` as tags, which is what a metric engine table with metadata columns reads.
+#[tokio::test]
+async fn native_subquery_frame_placement_diagnose_metadata_tags() {
+    let specs = vec![(
+        (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
+        3,
+        1,
+    )];
+    let tags = vec![vec![
+        "tag_0".to_string(),
+        "__type__".to_string(),
+        "__unit__".to_string(),
+    ]];
+    for query in [
+        "absent_over_time(rate(nonexistent[5m])[5m:])",
+        "days_in_month(min_over_time((idelta(m_meta[1m]))[1m:1m]))",
+        "clamp_max(sum_over_time(acos(m_meta)[90s:30s]),10)",
+        "absent_over_time(rate(m_meta[5m])[5m:1m])",
+        "max_over_time(avg_over_time(m_meta[1m:1m])[5m:10s])",
+        "max_over_time(rate(m_meta[5m])[5m:])",
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await;
+        match plan {
+            Ok(plan) => eprintln!("DIAGM `{query}`: NATIVE\n{}", plan.display_indent()),
+            Err(error) => eprintln!("DIAGM `{query}`: DECLINED {error}"),
+        }
+    }
+}
