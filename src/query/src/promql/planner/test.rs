@@ -19907,21 +19907,12 @@ async fn native_subquery_frame_placement_answers_metadata_tagged_scans() {
     }
 }
 
-/// Whether `plan` publishes a series frame for the stage above it: a raw source, a native stage of
-/// its own, or a merge scan over one of them.
+/// Whether `plan` publishes a series frame for the stage above it.
+///
+/// A frame is what its own schema declares, whichever node produces it: a native stage that
+/// publishes rows declares the statement's columns instead and refuses to parse as one.
 fn publishes_series_frames(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Extension(Extension { node }) => {
-            if node.as_any().is::<RawSeriesSource>() || node.as_any().is::<FusedSeries>() {
-                return true;
-            }
-            node.as_any()
-                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
-                .is_some_and(|merge| publishes_series_frames(merge.input()))
-        }
-        LogicalPlan::Projection(projection) => publishes_series_frames(&projection.input),
-        _ => false,
-    }
+    SeriesFrameDeclaration::parse(plan.schema().as_arrow()).is_ok()
 }
 
 fn find_merge_scan(plan: &LogicalPlan) -> Option<&crate::dist_plan::MergeScanLogicalPlan> {
@@ -19940,10 +19931,14 @@ fn find_merge_scan(plan: &LogicalPlan) -> Option<&crate::dist_plan::MergeScanLog
 /// stage it places inside a region may bind the bare scans that region reads.
 fn assert_native_stages_read_frames(plan: &LogicalPlan, inside_a_merge: bool, query: &str) {
     if let LogicalPlan::Extension(Extension { node }) = plan {
-        if node.as_any().is::<crate::dist_plan::MergeScanLogicalPlan>() {
-            for input in plan.inputs() {
-                assert_native_stages_read_frames(input, true, query);
-            }
+        // `MergeScanLogicalPlan` reports no inputs, so its own reachable subtree is behind
+        // `input()`; reading `plan.inputs()` here would check nothing and skip the code that runs
+        // where the scans are read.
+        if let Some(merge) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+        {
+            assert_native_stages_read_frames(merge.input(), true, query);
             return;
         }
         if let Some(stage) = node.as_any().downcast_ref::<FusedSeries>()
@@ -20023,5 +20018,37 @@ async fn native_subquery_frame_placement_reads_frames_above_the_merge() {
             );
             assert_native_stages_read_frames(&analyzed, false, &query);
         }
+    }
+}
+
+/// A pointwise parent of a two-input match stays in the fused segment that matches.
+///
+/// The match runs over the scans of two inputs and publishes frames; a scalar broadcast over its
+/// answer reads the same rows pointwise. Cutting it into a stage of its own adds a boundary that
+/// gathers nothing.
+#[tokio::test]
+async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
+    let tables = [
+        (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
+        (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
+    ];
+    for query in ["(a / b) * 100", "((a > b) / a) * 100"] {
+        let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        let stages = fused_stages(&plan);
+        let root = stages
+            .first()
+            .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
+        let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
+            panic!(
+                "`{query}` broadcasts a scalar over the match: {}",
+                root.tree()
+            );
+        };
+        assert!(
+            matches!(left.expr, NativeExpr::Binary { .. }),
+            "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+            plan.display_indent()
+        );
     }
 }

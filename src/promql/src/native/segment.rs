@@ -134,14 +134,24 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
 
 /// Whether `segment_tree` may cut `node`: the shapes the caller asks for a placement of.
 ///
-/// A gathering root is [`InputLocality::SinglePartition`], a subquery window answers per series on
-/// a grid of its own, and [`region_local_segment`] refuses the nodes a region may only read a
-/// fragment of. Placing one of them gathers its scan, so cutting a per-series prefix out of it is
-/// what keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are.
+/// A gathering root is [`InputLocality::SinglePartition`] and a subquery window answers per series
+/// on a grid of its own. Placing either gathers its scan, so cutting a per-series prefix out of it
+/// keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are. A node a
+/// region can only read a fragment of is placed for the same reason.
+///
+/// A match is not one of them: [`InputLocality::MatchingLocal`] says the router below brings the two
+/// sides of each pairing together, so the node above the match runs in the match's own segment
+/// instead of a stage of its own.
 fn segmentable(node: &NativeNode) -> bool {
-    matches!(input_locality(node), InputLocality::SinglePartition)
-        || evaluated_input_window(node)
-        || !region_local_segment(node)
+    // A subquery window answers per series on its own grid, whatever its locality reports.
+    if evaluated_input_window(node) {
+        return true;
+    }
+    match input_locality(node) {
+        InputLocality::SinglePartition => true,
+        InputLocality::MatchingLocal(_) => false,
+        InputLocality::PartitionLocal => !region_local_segment(node),
+    }
 }
 
 /// Whether the dist analyzer places a segment over `node` below the `MergeScan`.
