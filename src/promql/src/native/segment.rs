@@ -132,12 +132,12 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
     matches!(&node.expr, NativeExpr::Window { op, .. } if op.input_grid.is_some())
 }
 
-/// Whether a segment can be placed over `node`, so cutting below it keeps a scan to read.
+/// Whether `segment_tree` may cut `node`: the shapes the caller asks for a placement of.
 ///
-/// A gathering node is placed above the merge; a subquery window answers per series on a grid of
-/// its own. A node that a region may only read a fragment of is placed too: the caller that had to
-/// ask for a placement for that reason has no other way to keep the scan width, and
-/// [`cut_as_segment`] still decides which of its prefixes may be cut.
+/// A gathering root is [`InputLocality::SinglePartition`], a subquery window answers per series on
+/// a grid of its own, and [`region_local_segment`] refuses the nodes a region may only read a
+/// fragment of. Placing one of them gathers its scan, so cutting a per-series prefix out of it is
+/// what keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are.
 fn segmentable(node: &NativeNode) -> bool {
     matches!(input_locality(node), InputLocality::SinglePartition)
         || evaluated_input_window(node)
@@ -899,11 +899,8 @@ pub fn segment_tree(
                     field_names,
                 )
             });
-            // A canonical boundary cannot run per partition when its own prefix is a boundary: the
-            // pieces of one label set have to be collected before the window above them folds, and
-            // only that inner boundary's router collects them. Segmenting the cut gives the inner
-            // boundary the stage it needs, and the recursion ends because each level turns its own
-            // inner boundary into an input.
+            // `canonical_boundary_stages` refuses a prefix that is itself a boundary, so a
+            // canonical cut whose prefix is one becomes a segment of its own first.
             let built = built.or_else(|| {
                 (first_iteration && canonical)
                     .then(|| segmented_cut(cut))
@@ -960,8 +957,8 @@ pub fn segment_tree(
                 child_tags[index] = source_tags.clone();
             }
         }
-        // Recursion reaches a merge inside a subquery window with the statement's grid, so the
-        // boundary binds the grid its own frames are published on.
+        // Recursion reaches a merge inside a subquery window with the statement's grid, not the
+        // subquery's, so the root's own grid is bound.
         let publish_grid = fused_publish_grid(parent.root(), grid);
         return canonical_boundary_stages(
             Arc::clone(&promql),
