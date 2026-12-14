@@ -19906,3 +19906,122 @@ async fn native_subquery_frame_placement_answers_metadata_tagged_scans() {
         assert_stage_grids_agree(&plan, query);
     }
 }
+
+/// Whether `plan` publishes a series frame for the stage above it: a raw source, a native stage of
+/// its own, or a merge scan over one of them.
+fn publishes_series_frames(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Extension(Extension { node }) => {
+            if node.as_any().is::<RawSeriesSource>() || node.as_any().is::<FusedSeries>() {
+                return true;
+            }
+            node.as_any()
+                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+                .is_some_and(|merge| publishes_series_frames(merge.input()))
+        }
+        LogicalPlan::Projection(projection) => publishes_series_frames(&projection.input),
+        _ => false,
+    }
+}
+
+fn find_merge_scan(plan: &LogicalPlan) -> Option<&crate::dist_plan::MergeScanLogicalPlan> {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(merge) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+    {
+        return Some(merge);
+    }
+
+    plan.inputs().into_iter().find_map(find_merge_scan)
+}
+
+/// A native stage the analyzer keeps above the merge reads the frames the merge publishes; only a
+/// stage it places inside a region may bind the bare scans that region reads.
+fn assert_native_stages_read_frames(plan: &LogicalPlan, inside_a_merge: bool, query: &str) {
+    if let LogicalPlan::Extension(Extension { node }) = plan {
+        if node.as_any().is::<crate::dist_plan::MergeScanLogicalPlan>() {
+            for input in plan.inputs() {
+                assert_native_stages_read_frames(input, true, query);
+            }
+            return;
+        }
+        if let Some(stage) = node.as_any().downcast_ref::<FusedSeries>()
+            && !inside_a_merge
+        {
+            for input in stage.children() {
+                assert!(
+                    publishes_series_frames(input),
+                    "`{query}`: a native stage above the merge scan binds the frames it publishes, \
+                     but this one binds {input}"
+                );
+            }
+        }
+    }
+    for input in plan.inputs() {
+        assert_native_stages_read_frames(input, inside_a_merge, query);
+    }
+}
+
+/// A map whose cut the analyzer keeps above the merge reads the frames the merge publishes, not a
+/// bare scan.
+///
+/// `abs(ceil(...))` wraps a subquery window in a map, and a `Window` over an evaluated input folds a
+/// vector it only sees a fragment of: the window's verdict covers that map, so the dist analyzer keeps
+/// it above the merge scan. A bare scan answers rows where such a stage declares a frame.
+#[tokio::test]
+async fn native_subquery_frame_placement_reads_frames_above_the_merge() {
+    let state = QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    );
+    // `m` answers the empty label set and `m_tags` the same shape with two hosts, so the placement
+    // is not about the labels a statement happens to carry. The second query has no map above the
+    // window, which is the prefix the analyzer does place in a region.
+    for (table, num_tag) in [("m", 0usize), ("m_tags", 2)] {
+        for query in [
+            format!("abs(ceil(max_over_time(rate({table}[5m])[5m:1m])))"),
+            format!("ceil(max_over_time(rate({table}[5m])[5m:1m]))"),
+        ] {
+            let provider = build_test_table_provider_with_options(
+                &[(DEFAULT_SCHEMA_NAME.to_string(), table.to_string())],
+                num_tag,
+                1,
+                vec![],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+                ConcreteDataType::float64_datatype(),
+                NATIVE_ENGINE,
+            )
+            .await;
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                provider,
+                &build_eval_stmt(&query),
+                &state,
+                None,
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
+            assert_stage_grids_agree(&plan, &query);
+            let analyzed = state
+                .session_state()
+                .analyzer()
+                .execute_and_check(plan, state.session_state().config_options(), |_, _| {})
+                .unwrap_or_else(|error| panic!("`{query}`: {error}"));
+            assert!(
+                find_merge_scan(&analyzed).is_some(),
+                "`{query}` reads a table its regions serve: {}",
+                analyzed.display_indent()
+            );
+            assert_native_stages_read_frames(&analyzed, false, &query);
+        }
+    }
+}

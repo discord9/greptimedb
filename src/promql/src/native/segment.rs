@@ -875,7 +875,13 @@ pub fn segment_tree(
             let canonical = matches!(cut.expr, NativeExpr::Merge { .. });
             let built = if first_iteration && contains_global_consumer(cut) {
                 segmented_cut(cut)
-            } else if first_iteration && !canonical && !remote_raw_boundary {
+            } else if first_iteration
+                && !canonical
+                && !remote_raw_boundary
+                && region_local_segment(cut)
+            {
+                // A bare scan is only readable where its region reads it, so a cut the analyzer keeps
+                // above the merge reads the frames this loop publishes instead.
                 build_inner_segment(cut, bare_scans, per_source, grid, output_tags_of)
             } else {
                 None
