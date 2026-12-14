@@ -498,10 +498,14 @@ TQL ANALYZE (0, 5, '5s') ((tsid_binary_join_left > tsid_binary_join_right) / tsi
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Binary: * ignoring [] one-to-one, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
+|_|_|_Scalar: 100_|
+|_|_|_]_|
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
 |_|_|_Binary: / ignoring [] one-to-one, REDACTED
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_Input: evaluated samples source=1, contiguous, REDACTED
-|_|_|_Scalar: 100_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
