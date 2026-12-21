@@ -21210,24 +21210,22 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     )
     .await;
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
-    let (partition, storage) = if narthex {
-        (
-            "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:05:00', ts >= '1970-01-01 00:05:00') ",
-            ", 'sst_format'='narthex'",
-        )
+    let create = "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job, instance))";
+    if narthex {
+        crate::test_util::create_legacy_narthex_table(
+            instance,
+            &format!("{create} PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:05:00', ts >= '1970-01-01 00:05:00') \
+                      ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')"),
+            ctx.clone(),
+        ).await;
     } else {
-        ("", "")
-    };
-    execute_all(
-        instance,
-        &format!(
-            "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-             PRIMARY KEY(job, instance)) {partition}ENGINE=metric \
-             WITH ('physical_metric_table'='true'{storage})"
-        ),
-        ctx.clone(),
-    )
-    .await;
+        execute_all(
+            instance,
+            &format!("{create} ENGINE=metric WITH ('physical_metric_table'='true')"),
+            ctx.clone(),
+        )
+        .await;
+    }
     for metric in ["split_a", "split_b"] {
         execute_all(
             instance,
@@ -21415,7 +21413,7 @@ async fn setup_narthex_ratio_database(instance: &Arc<Instance>, db: &str) {
     )
     .await;
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
-    execute_all(
+    crate::test_util::create_legacy_narthex_table(
         instance,
         "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
          PRIMARY KEY(job, instance)) \
@@ -21756,7 +21754,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         .build(false)
         .await;
     let instance = cluster.fe_instance().clone();
-    execute_all(
+    crate::test_util::create_legacy_narthex_table(
         &instance,
         "CREATE TABLE rate_probe_phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
          val DOUBLE, PRIMARY KEY(job, instance)) \
@@ -21776,6 +21774,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
     // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`) of a series of
     // slope `k` = 1..=4, and the window `@ 300 offset 30s` holds the ten from `0` through `270s`.
+    // Clamping rate at 0.08 raises the first two slopes and leaves the last two alone; clamping
+    // increase at 25 caps the last two.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21820,81 +21820,106 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     ];
 
     // The query, the function the regions evaluate, the value a series of slope `k` answers at
-    // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
-    // value for the whole vector, so it reads no series.
+    // `n = t/30`, whether the answer keeps the metric name, and the operation the regions run over
+    // the evaluated frames. The folded `sum(rate)` answers one value for the whole vector, so it
+    // reads no series.
     type ProbeAnswer = Option<fn(f64, f64) -> f64>;
     const RATE: &str = "rate(rate_probe[5m])";
     const ANCHORED_RATE: &str = "rate(rate_probe[5m] @ end())";
     const MAX_OVER_TIME: &str = "max_over_time(rate_probe[5m])";
     const ANCHORED_MAX_OVER_TIME: &str = "max_over_time(rate_probe[5m] @ end())";
-    let probes: [(&str, &str, ProbeAnswer, bool); 13] = [
-        (RATE, "Rate", Some(|k, _| k / 30.0), false),
-        (ANCHORED_RATE, "Rate", Some(|k, _| k / 30.0), false),
-        ("sum(rate(rate_probe[5m]))", "Rate", None, false),
+    let probes: [(&str, &str, ProbeAnswer, bool, Option<&str>); 15] = [
+        (RATE, "Rate", Some(|k, _| k / 30.0), false, None),
+        (ANCHORED_RATE, "Rate", Some(|k, _| k / 30.0), false, None),
+        ("sum(rate(rate_probe[5m]))", "Rate", None, false, None),
+        (
+            "clamp_min(rate(rate_probe[5m]), 0.08)",
+            "Rate",
+            Some(|k, _| (k / 30.0).max(0.08)),
+            false,
+            Some("ClampMin"),
+        ),
+        (
+            "clamp_max(increase(rate_probe[5m]), 25)",
+            "Increase",
+            Some(|k, _| (k * 10.0).min(25.0)),
+            false,
+            Some("ClampMax"),
+        ),
         (
             "increase(rate_probe[5m])",
             "Increase",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "irate(rate_probe[5m])",
             "Irate",
             Some(|k, _| k / 30.0),
             false,
+            None,
         ),
         (
             "delta(rate_probe[5m])",
             "Delta",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "avg_over_time(rate_probe[5m])",
             "AvgOverTime",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             MAX_OVER_TIME,
             "MaxOverTime",
             Some(|k, n| k * n + 1.0),
             false,
+            None,
         ),
         (
             ANCHORED_MAX_OVER_TIME,
             "MaxOverTime",
             Some(|k, _| k * 20.0 + 1.0),
             false,
+            None,
         ),
         (
             "first_over_time(rate_probe[5m])",
             "FirstOverTime",
             Some(|k, n| k * (n - 9.0) + 1.0),
             true,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m])",
             "LastOverTime",
             Some(|k, n| k * n + 1.0),
             true,
+            None,
         ),
         (
             "quantile_over_time(0.5, rate_probe[5m])",
             "QuantileOverTime(0.5)",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m] @ 300 offset 30s)",
             "LastOverTime",
             Some(|k, _| k * 9.0 + 1.0),
             true,
+            None,
         ),
     ];
 
     let mut direct = Vec::new();
-    for (expression, function, answers, keeps_name) in probes {
+    for (expression, function, answers, keeps_name, remote_op) in probes {
         let folded = answers.is_none();
         let before = cluster
             .datanode_rpc_stats
@@ -22050,6 +22075,23 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 && remote.contains("stage: Partial") == folded,
             "{expression}: {remote}"
         );
+        if let Some(op) = remote_op {
+            let expression_op = expression.split('(').next().unwrap_or(expression);
+            assert!(
+                remote.contains(op),
+                "{expression}: the regions evaluate {expression_op}: {remote}"
+            );
+            let trees = fused_nodes_in_root(&plan)
+                .iter()
+                .map(fused_node_tree)
+                .collect::<Vec<_>>();
+            assert!(
+                trees
+                    .iter()
+                    .all(|tree| !tree.contains(expression_op) && !tree.contains(op)),
+                "{expression}: the frontend does not evaluate {expression_op}: {trees:?}"
+            );
+        }
         let expected_points = if expression == ANCHORED_RATE || expression == ANCHORED_MAX_OVER_TIME
         {
             Some(1u64)
@@ -22123,10 +22165,15 @@ async fn native_promql_reports_conflicting_samples_across_regions() {
         .await;
     let instance = standalone.fe_instance();
     let ctx = QueryContext::arc();
-    for sql in [
+    crate::test_util::create_legacy_narthex_table(
+        instance,
         "CREATE TABLE phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job)) \
          PARTITION ON COLUMNS (val) (val < 0, val >= 0) ENGINE=metric \
          WITH ('physical_metric_table'='true', 'sst_format'='narthex', 'append_mode'='true')",
+        ctx.clone(),
+    )
+    .await;
+    for sql in [
         "CREATE TABLE value_split (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
          PRIMARY KEY(job)) ENGINE=metric WITH ('on_physical_table'='phy')",
         "INSERT INTO value_split (job, ts, val) VALUES ('api', 0, 5), ('api', 60000, -1)",
@@ -23219,10 +23266,10 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
 }
 
 /// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
+/// series identity through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
 /// while fresh SQL and native plans answer both regions.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_narthex_value_repartition_rejects_stale_plans() {
+async fn distributed_narthex_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _store_guard) =
         crate::test_util::get_test_store_config(&crate::test_util::StorageType::File);
@@ -23309,9 +23356,18 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
         );
     }
 
-    execute_all(
+    let error = crate::test_util::try_execute_sql(
         &instance,
         "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (val) (val < 150, val >= 150)",
+    )
+    .await
+    .unwrap_err();
+    let root = common_error::root_source(&error).unwrap_or(&error);
+    assert!(root.to_string().contains("Narthex requires"), "{root}");
+
+    execute_all(
+        &instance,
+        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (__table_id, __tsid) (__tsid < 100, __tsid >= 100)",
         QueryContext::arc(),
     )
     .await;
@@ -23323,13 +23379,13 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
             (240_000, "h0".to_string(), 240.0),
         ],
         fresh_sql,
-        "a fresh SQL plan reads both value-partitioned rows"
+        "a fresh SQL plan reads both rows after repartition"
     );
     let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
     assert_eq!(
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,
-        "a fresh native plan rates the split series at 1.0"
+        "a fresh native plan rates the series after repartition at 1.0"
     );
 
     for (label, plan, context) in [
