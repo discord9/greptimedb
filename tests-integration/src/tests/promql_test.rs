@@ -21823,8 +21823,13 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
     // value for the whole vector, so it reads no series.
     type ProbeAnswer = Option<fn(f64, f64) -> f64>;
-    let probes: [(&str, &str, ProbeAnswer, bool); 11] = [
-        ("rate(rate_probe[5m])", "Rate", Some(|k, _| k / 30.0), false),
+    const RATE: &str = "rate(rate_probe[5m])";
+    const ANCHORED_RATE: &str = "rate(rate_probe[5m] @ end())";
+    const MAX_OVER_TIME: &str = "max_over_time(rate_probe[5m])";
+    const ANCHORED_MAX_OVER_TIME: &str = "max_over_time(rate_probe[5m] @ end())";
+    let probes: [(&str, &str, ProbeAnswer, bool); 13] = [
+        (RATE, "Rate", Some(|k, _| k / 30.0), false),
+        (ANCHORED_RATE, "Rate", Some(|k, _| k / 30.0), false),
         ("sum(rate(rate_probe[5m]))", "Rate", None, false),
         (
             "increase(rate_probe[5m])",
@@ -21851,9 +21856,15 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             false,
         ),
         (
-            "max_over_time(rate_probe[5m])",
+            MAX_OVER_TIME,
             "MaxOverTime",
             Some(|k, n| k * n + 1.0),
+            false,
+        ),
+        (
+            ANCHORED_MAX_OVER_TIME,
+            "MaxOverTime",
+            Some(|k, _| k * 20.0 + 1.0),
             false,
         ),
         (
@@ -21920,7 +21931,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             display_plan_tree(&plan)
         );
         let (_, rows) = native_labelled_rows(output).await;
-        if expression == "rate(rate_probe[5m])" {
+        if expression == RATE {
             direct = rows.iter().filter(|row| row.0 > 300_000).cloned().collect();
         }
         let after = cluster
@@ -22039,6 +22050,26 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 && remote.contains("stage: Partial") == folded,
             "{expression}: {remote}"
         );
+        let expected_points = if expression == ANCHORED_RATE || expression == ANCHORED_MAX_OVER_TIME
+        {
+            Some(1u64)
+        } else if expression == RATE || expression == MAX_OVER_TIME {
+            Some(TIMESTAMPS_MS.len() as u64)
+        } else {
+            None
+        };
+        if let Some(points) = expected_points {
+            let grid = declaration
+                .series()
+                .eval_grid
+                .as_ref()
+                .unwrap_or_else(|| panic!("{expression}: an evaluated frame declares a grid"));
+            assert_eq!(
+                points,
+                grid.spec().len,
+                "{expression}: the merge scan declares {points} point(s) per series: {remote}"
+            );
+        }
     }
 
     let sql = "TQL EVAL (600, 600, '1s') rate(rate_probe[5m])[5m:1m]";

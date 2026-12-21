@@ -1091,7 +1091,7 @@ impl PromPlanner {
             return Ok(declined("statement_grid_unavailable"));
         };
         // Every lowering below publishes on this grid, the child grid for a subquery root.
-        let grid = child_grid.unwrap_or(statement);
+        let grid = child_grid.unwrap_or_else(|| Arc::clone(&statement));
         if selectors.is_empty() {
             let mut compile_stmt = stmt.clone();
             compile_stmt.expr = effective_expr.clone();
@@ -2082,7 +2082,8 @@ impl PromPlanner {
                     &mut children,
                     &mut source_tags,
                     &per_source,
-                    &grid,
+                    &statement,
+                    statement_kind,
                     fused_output_tags,
                 )
             })
@@ -2228,6 +2229,8 @@ impl PromPlanner {
                     metric_name: metric,
                 },
                 format,
+                statement_kind,
+                &statement,
                 output_schema,
                 &output_tags,
             )

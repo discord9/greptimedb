@@ -34,7 +34,8 @@ use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCor
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
-use datatypes::series::time::EvalGrid;
+use datatypes::series::samples::SeriesSchema;
+use datatypes::series::time::{EvalGrid, GridSpec};
 use store_api::region_engine::RawLabelSource;
 
 use crate::extension_plan::{
@@ -44,9 +45,10 @@ use crate::extension_plan::{
 use crate::native::plan::candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    pointwise_input, reads_across_series,
+    BoundInput, BoundWindow, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree,
+    NativeType, pointwise_input, reads_across_series,
 };
+use crate::range_eval::{RangeFunction, RangeWindow};
 
 /// The planner's output tag columns for a node, given each source's tag columns.
 pub type OutputTags = fn(&NativeNode, &[Vec<String>]) -> Option<Vec<String>>;
@@ -695,6 +697,104 @@ pub fn fused_output_schema(
     Ok(Arc::new(DFSchema::new_with_metadata(columns, metadata)?))
 }
 
+/// A direct raw-input `@`-anchored step-invariant window whose value holds at every grid point.
+///
+/// Its producer publishes the one point the evaluator reads, on a singleton grid, and its
+/// consumer is a `Window(Input)` that recovers the original grid with `last_over_time` over it.
+struct SingletonWindow {
+    producer: NativeTree,
+    consumer: NativeTree,
+}
+
+impl SingletonWindow {
+    /// `None` unless `node` is a multi-point float window over one raw input, anchored at `@` on
+    /// `statement_grid`, that the runtime supports.
+    fn new(
+        node: &NativeNode,
+        input_kind: Option<FieldKind>,
+        statement_grid: &EvalGrid,
+    ) -> Option<Self> {
+        if input_kind != Some(FieldKind::Float) {
+            return None;
+        }
+        let NativeExpr::Window { input, op } = &node.expr else {
+            return None;
+        };
+        if op.input_grid.is_some()
+            || op.window.anchor_ms.is_none()
+            || op.window.modifier.is_some()
+            || matches!(op.function, RangeFunction::PredictLinear(_))
+        {
+            return None;
+        }
+        if !matches!(&input.expr, NativeExpr::Input(_))
+            || !input
+                .output
+                .samples()
+                .is_some_and(|schema| schema.eval_grid.is_none())
+        {
+            return None;
+        }
+        let schema = node.output.samples()?;
+        let original_grid = schema.eval_grid.as_ref()?;
+        let spec = original_grid.spec();
+        if spec != statement_grid.spec() || spec.len <= 1 {
+            return None;
+        }
+        let singleton_spec = GridSpec::try_new(spec.start_ms, spec.step_ms, 1).ok()?;
+        let singleton_grid = Arc::new(EvalGrid::try_deferred(singleton_spec).ok()?);
+        let singleton_output = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: Arc::clone(&schema.fields),
+            eval_grid: Some(Arc::clone(&singleton_grid)),
+        }));
+        let producer = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(input.as_ref().clone()),
+                op: BoundWindow {
+                    output_grid: Arc::clone(&singleton_grid),
+                    ..op.clone()
+                },
+            },
+            output: singleton_output.clone(),
+        })
+        .ok()?;
+        let consumer = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(frame_input(0, &singleton_output)),
+                op: BoundWindow {
+                    function: RangeFunction::LastOverTime,
+                    window: RangeWindow {
+                        range_ms: 1,
+                        offset_ms: 0,
+                        anchor_ms: Some(spec.start_ms),
+                        modifier: None,
+                    },
+                    input_grid: Some(singleton_grid),
+                    output_grid: Arc::clone(original_grid),
+                },
+            },
+            output: node.output.clone(),
+        })
+        .ok()?;
+        (native_tree_supported(&producer) && native_tree_supported(&consumer))
+            .then_some(Self { producer, consumer })
+    }
+}
+
+/// The `FusedSeries` metric binding for an evaluated frame whose labels are `tags`.
+fn consumer_metric_name(tags: &[String], metric_name: Option<Arc<str>>) -> Option<Arc<str>> {
+    if tags.iter().any(|tag| tag == METRIC_NAME) {
+        metric_name
+    } else {
+        None
+    }
+}
+
+/// A consumer tree reading one evaluated input on its own schema.
+fn rows_input(schema: &Arc<SeriesSchema>) -> datafusion::common::Result<NativeTree> {
+    NativeTree::try_new(frame_input(0, &NativeType::Samples(Arc::clone(schema))))
+}
+
 /// The grid a `FusedSeries` publishes on: its root's grid, which inside a subquery is the
 /// subquery's grid, or `statement_grid` for a root without one.
 fn fused_publish_grid(root: &NativeNode, statement_grid: &Arc<EvalGrid>) -> Arc<EvalGrid> {
@@ -769,10 +869,10 @@ pub fn canonical_boundary_stages(
     if format == FusedOutputFormat::SeriesFrame {
         return Some((producer, output_tags));
     }
+    let input = rows_input(schema).ok()?;
     let plan = rows_consumer(
         promql,
-        schema,
-        Arc::clone(grid),
+        input,
         time_index,
         &output_tags,
         metric.clone(),
@@ -783,37 +883,29 @@ pub fn canonical_boundary_stages(
     Some((plan, output_tags))
 }
 
-/// Builds the rows consumer of an evaluated frame: the producer's frame as its one input.
+/// Builds the rows consumer of an evaluated frame over `tree`, the producer's frame as its one
+/// input.
 ///
 /// `tags` are the labels the frame reports, and `metric_name` names the source metric only when a
 /// tag column carries it.
 #[allow(clippy::too_many_arguments)]
 fn rows_consumer(
     promql: Arc<str>,
-    schema: &Arc<datatypes::series::samples::SeriesSchema>,
-    grid: Arc<EvalGrid>,
+    tree: NativeTree,
     time_index: &str,
     tags: &[String],
     metric_name: Option<Arc<str>>,
     output_schema: DFSchemaRef,
     producer: LogicalPlan,
 ) -> datafusion::common::Result<LogicalPlan> {
-    let evaluated = NativeType::Samples(Arc::clone(schema));
-    let tree = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Input(BoundInput {
-            source_index: 0,
-            output: evaluated.clone(),
-            ordering: NATIVE_ORDERING,
-            time_unit: Default::default(),
-        }),
-        output: evaluated,
-    })?;
     // A frame names each series' own metric, so the binding names one only when a tag column does.
-    let metric_name = if tags.iter().any(|tag| tag == METRIC_NAME) {
-        metric_name
-    } else {
-        None
-    };
+    let metric_name = consumer_metric_name(tags, metric_name);
+    let grid = tree
+        .root()
+        .output
+        .grid()
+        .map(Arc::clone)
+        .ok_or_else(|| DataFusionError::Plan("the rows consumer tree has no grid".into()))?;
     let consumer = FusedSeries::try_new_with_format(
         promql,
         tree,
@@ -840,12 +932,15 @@ fn rows_consumer(
 /// `output_schema` is the rows layout the caller publishes for [`FusedOutputFormat::PlainRows`],
 /// and `frame_tags` are the labels the producer's root reports. `Ok(None)` when `tree` has no
 /// evaluated samples root; construction failures are errors.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluated_frame_stages(
     promql: Arc<str>,
     tree: NativeTree,
     child: LogicalPlan,
     binding: FusedSeriesBinding,
     format: FusedOutputFormat,
+    input_kind: Option<FieldKind>,
+    statement_grid: &Arc<EvalGrid>,
     output_schema: DFSchemaRef,
     frame_tags: &[String],
 ) -> datafusion::common::Result<Option<LogicalPlan>> {
@@ -856,29 +951,67 @@ pub fn evaluated_frame_stages(
         return Ok(None);
     }
     let schema = Arc::clone(schema);
-    let frame = FusedSeries::series_frame_schema(&tree)?;
-    let frame = DFSchema::try_from(frame.as_ref().clone())?;
-    let producer = FusedSeries::try_new_with_format(
+    let (producer_tree, recovery) =
+        match SingletonWindow::new(tree.root(), input_kind, statement_grid) {
+            Some(SingletonWindow { producer, consumer }) => (producer, Some(consumer)),
+            None => (tree, None),
+        };
+    let FusedSeriesBinding {
+        grid,
+        time_index,
+        tags,
+        metric_name,
+    } = binding;
+    let producer_grid = fused_publish_grid(producer_tree.root(), &grid);
+    let Some(producer) = frame_stages(
         Arc::clone(&promql),
-        tree,
-        binding.clone(),
+        producer_tree,
+        FusedSeriesBinding {
+            grid: producer_grid,
+            time_index: time_index.clone(),
+            tags,
+            metric_name: metric_name.clone(),
+        },
         vec![child],
-        Arc::new(frame),
-        FusedOutputFormat::SeriesFrame,
-    )?;
-    let producer = LogicalPlan::Extension(Extension {
-        node: Arc::new(producer),
-    });
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(recovery) = recovery {
+        let recovery_grid = fused_publish_grid(recovery.root(), &grid);
+        if format == FusedOutputFormat::SeriesFrame {
+            return frame_stages(
+                promql,
+                recovery,
+                FusedSeriesBinding {
+                    grid: recovery_grid,
+                    time_index,
+                    tags: frame_tags.to_vec(),
+                    metric_name: consumer_metric_name(frame_tags, metric_name),
+                },
+                vec![producer],
+            );
+        }
+        return rows_consumer(
+            promql,
+            recovery,
+            &time_index,
+            frame_tags,
+            metric_name,
+            output_schema,
+            producer,
+        )
+        .map(Some);
+    }
     if format == FusedOutputFormat::SeriesFrame {
         return Ok(Some(producer));
     }
     rows_consumer(
         promql,
-        &schema,
-        Arc::clone(&binding.grid),
-        &binding.time_index,
+        rows_input(&schema)?,
+        &time_index,
         frame_tags,
-        binding.metric_name.clone(),
+        metric_name,
         output_schema,
         producer,
     )
@@ -1036,7 +1169,8 @@ fn build_evaluated_segment(
 }
 
 /// `Ok(None)` when the native runtime does not support `tree`; construction failures are errors.
-fn frame_segment(
+fn frame_stages(
+    promql: Arc<str>,
     tree: NativeTree,
     binding: FusedSeriesBinding,
     inputs: Vec<LogicalPlan>,
@@ -1047,7 +1181,7 @@ fn frame_segment(
     let frame = FusedSeries::series_frame_schema(&tree)?;
     let frame = DFSchema::try_from(frame.as_ref().clone())?;
     let plan = FusedSeries::try_new_with_format(
-        Arc::from("segment"),
+        promql,
         tree,
         binding,
         inputs,
@@ -1059,6 +1193,14 @@ fn frame_segment(
     })))
 }
 
+fn frame_segment(
+    tree: NativeTree,
+    binding: FusedSeriesBinding,
+    inputs: Vec<LogicalPlan>,
+) -> datafusion::common::Result<Option<LogicalPlan>> {
+    frame_stages(Arc::from("segment"), tree, binding, inputs)
+}
+
 impl RegionalPlacement {
     /// Whether the complete tree is a single regional producer.
     pub fn at_root(&self) -> bool {
@@ -1068,13 +1210,14 @@ impl RegionalPlacement {
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
     /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
     /// inputs; construction failures are errors.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn into_frontend(
         self,
         children: &mut [LogicalPlan],
         source_tags: &mut [Vec<String>],
         per_source: &[(Option<Arc<str>>, String, Vec<String>)],
-        grid: &Arc<EvalGrid>,
+        statement_grid: &Arc<EvalGrid>,
+        input_kind: Option<FieldKind>,
         output_tags_of: OutputTags,
     ) -> datafusion::common::Result<Option<NativeTree>> {
         let Some(frontend) = self.frontend else {
@@ -1113,37 +1256,55 @@ impl RegionalPlacement {
             let Some(tags) = output_tags_of(&node, source_tags) else {
                 return Ok(None);
             };
+            let context = |error: DataFusionError| {
+                DataFusionError::Context(
+                    format!("cannot build regional segment over source {index}"),
+                    Box::new(error),
+                )
+            };
             let local = NativeTree::try_new(if index == 0 {
                 node
             } else {
                 rewrite_inner_segment(&node, &[index])
             })
-            .map_err(|error| {
-                DataFusionError::Context(
-                    format!("cannot build regional segment over source {index}"),
-                    Box::new(error),
-                )
-            })?;
+            .map_err(&context)?;
             let Some((metric, time_index, scan_tags)) = per_source.get(index) else {
                 return Err(DataFusionError::Internal(format!(
                     "regional cut source {index} is out of range for {} prepared sources",
                     per_source.len()
                 )));
             };
+            let (producer_tree, recovery) =
+                match SingletonWindow::new(local.root(), input_kind, statement_grid) {
+                    Some(SingletonWindow { producer, consumer }) => (producer, Some(consumer)),
+                    None => (local, None),
+                };
             let binding = FusedSeriesBinding {
-                grid: fused_publish_grid(local.root(), grid),
+                grid: fused_publish_grid(producer_tree.root(), statement_grid),
                 time_index: time_index.clone(),
                 tags: scan_tags.clone(),
                 metric_name: metric.clone(),
             };
-            let Some(plan) = frame_segment(local, binding, vec![scan]).map_err(|error| {
-                DataFusionError::Context(
-                    format!("cannot build regional segment over source {index}"),
-                    Box::new(error),
-                )
-            })?
+            let Some(producer) =
+                frame_segment(producer_tree, binding, vec![scan]).map_err(&context)?
             else {
                 return Ok(None);
+            };
+            let plan = if let Some(recovery) = recovery {
+                let binding = FusedSeriesBinding {
+                    grid: fused_publish_grid(recovery.root(), statement_grid),
+                    time_index: time_index.clone(),
+                    tags: tags.clone(),
+                    metric_name: consumer_metric_name(&tags, metric.clone()),
+                };
+                let Some(consumer) =
+                    frame_segment(recovery, binding, vec![producer]).map_err(&context)?
+                else {
+                    return Ok(None);
+                };
+                consumer
+            } else {
+                producer
             };
             producers.push((index, plan, tags));
         }
@@ -1496,18 +1657,23 @@ pub fn segment_tree(
 mod tests {
     use std::sync::Arc;
 
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
     use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
     use datafusion::logical_expr::{EmptyRelation, TableScanBuilder, TableSource, Union};
+    use datatypes::series::SeriesLabels;
     use datatypes::series::SeriesOrdering;
-    use datatypes::series::samples::{FieldSpec, SeriesSchema};
+    use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
+    use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
     use datatypes::series::time::{EvalGrid, GridSpec};
 
     use super::*;
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        Grouping, InstantValue, MapOp,
+        BoundWindow, Grouping, InstantValue, MapOp,
     };
+    use crate::range_eval::{RangeEvaluator, RangeFunction, RangeWindow};
 
     fn grid() -> Arc<EvalGrid> {
         Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 4).unwrap()).unwrap())
@@ -1558,6 +1724,100 @@ mod tests {
             },
             output,
         }
+    }
+
+    fn anchored_window(range_ms: i64, anchor_ms: i64) -> RangeWindow {
+        RangeWindow {
+            range_ms,
+            offset_ms: 0,
+            anchor_ms: Some(anchor_ms),
+            modifier: None,
+        }
+    }
+
+    fn window_of(
+        input: NativeNode,
+        function: RangeFunction,
+        grid: &Arc<EvalGrid>,
+        window: RangeWindow,
+        input_grid: Option<Arc<EvalGrid>>,
+    ) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(input),
+                op: BoundWindow {
+                    function,
+                    window,
+                    input_grid,
+                    output_grid: Arc::clone(grid),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn raw_chunk(schema: &SeriesSchema, timestamps: Vec<i64>, values: Vec<f64>) -> RawSeriesChunk {
+        RawSeriesChunk::try_new(
+            schema,
+            Buffer::from_slice_ref(b"series-a"),
+            Some(SeriesLabels::try_new(None, Vec::new()).unwrap()),
+            RawTimestamps::try_new(ScalarBuffer::from(timestamps)).unwrap(),
+            SeriesFields::one(Samples::from_float(Float64Array::from(values))),
+            true,
+        )
+        .unwrap()
+    }
+
+    fn chunk_values(chunk: &crate::evaluated::EvaluatedChunk) -> Vec<Option<f64>> {
+        chunk
+            .series
+            .fields
+            .iter()
+            .next()
+            .map(|field| {
+                field
+                    .iter()
+                    .map(|sample| match sample {
+                        SampleRef::Float(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn assert_same_bits(left: &[Option<f64>], right: &[Option<f64>]) {
+        let bits = |values: &[Option<f64>]| -> Vec<Option<u64>> {
+            values
+                .iter()
+                .map(|value| value.as_ref().map(|value| value.to_bits()))
+                .collect()
+        };
+        assert_eq!(bits(left), bits(right));
+    }
+
+    fn raw_window(
+        function: RangeFunction,
+        grid: &Arc<EvalGrid>,
+        window: RangeWindow,
+        input_grid: Option<Arc<EvalGrid>>,
+    ) -> NativeNode {
+        window_of(raw_input_node(0), function, grid, window, input_grid)
+    }
+
+    fn rate_window(grid: &Arc<EvalGrid>, window: RangeWindow) -> NativeNode {
+        raw_window(RangeFunction::Rate, grid, window, None)
+    }
+
+    fn fused_series(plan: &LogicalPlan) -> &FusedSeries {
+        let LogicalPlan::Extension(extension) = plan else {
+            panic!("expected an extension plan");
+        };
+        extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .expect("expected a FusedSeries node")
     }
 
     #[derive(Debug)]
@@ -1695,9 +1955,14 @@ mod tests {
             cuts: Vec::new(),
         };
         let error = mismatch
-            .into_frontend(&mut children, &mut source_tags, &[], &grid, |_, tags| {
-                Some(tags.first()?.clone())
-            })
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &[],
+                &grid,
+                Some(FieldKind::Float),
+                |_, tags| Some(tags.first()?.clone()),
+            )
             .expect_err("a child/tag length mismatch is a planner bug");
         assert!(error.to_string().contains("source tag lists"), "{error}");
 
@@ -1716,6 +1981,7 @@ mod tests {
                     vec!["host".to_string()],
                 )],
                 &grid,
+                Some(FieldKind::Float),
                 |_, tags| Some(tags.first()?.clone()),
             )
             .expect_err("a cut naming a missing child is a planner bug");
@@ -1753,6 +2019,7 @@ mod tests {
                 &mut source_tags,
                 &per_source,
                 &grid,
+                Some(FieldKind::Float),
                 |_, _| Some(vec!["renamed_host".to_string()]),
             )
             .expect_err("a failed second producer must not be discarded");
@@ -1863,5 +2130,313 @@ mod tests {
             !contains_global_consumer(&map_over(selection(source, output))),
             "a selection is not a whole-vector consumer"
         );
+    }
+
+    #[test]
+    fn singleton_window_rejects_shapes_outside_the_prototype() {
+        let grid = grid();
+        let one = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 1).unwrap()).unwrap());
+        let child_grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(1, 1, 2).unwrap()).unwrap());
+        let anchored = anchored_window(2, 3);
+        let rate = rate_window(&grid, anchored);
+        let nested = window_of(
+            rate.clone(),
+            RangeFunction::LastOverTime,
+            &grid,
+            anchored,
+            Some(Arc::clone(&grid)),
+        );
+        let non_anchored = RangeWindow {
+            anchor_ms: None,
+            ..anchored
+        };
+        let rejects = |node: &NativeNode, kind: Option<FieldKind>, grid: &EvalGrid| {
+            assert!(SingletonWindow::new(node, kind, grid).is_none());
+        };
+        rejects(
+            &raw_window(RangeFunction::PredictLinear(1.0), &grid, anchored, None),
+            Some(FieldKind::Float),
+            &grid,
+        );
+        rejects(
+            &raw_window(RangeFunction::Rate, &grid, non_anchored, None),
+            Some(FieldKind::Float),
+            &grid,
+        );
+        rejects(&rate, Some(FieldKind::Histogram), &grid);
+        rejects(&rate, None, &grid);
+        rejects(
+            &raw_window(RangeFunction::Rate, &one, anchored_window(2, 0), None),
+            Some(FieldKind::Float),
+            &one,
+        );
+        rejects(&nested, Some(FieldKind::Float), &grid);
+        rejects(
+            &raw_window(RangeFunction::Rate, &child_grid, anchored, None),
+            Some(FieldKind::Float),
+            &grid,
+        );
+        assert!(SingletonWindow::new(&rate, Some(FieldKind::Float), &grid).is_some());
+    }
+
+    #[test]
+    fn singleton_window_recovers_rate_rows_bit_for_bit() {
+        let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 4).unwrap()).unwrap());
+        let schema = SeriesSchema {
+            fields: vec![FieldSpec {
+                name: Arc::from("value"),
+            }]
+            .into(),
+            eval_grid: None,
+        };
+        let rate = rate_window(&grid, anchored_window(20_000, 30_000));
+        let NativeExpr::Window { op, .. } = &rate.expr else {
+            panic!("the test tree is a window");
+        };
+        let mut original =
+            RangeEvaluator::try_new(&schema, Arc::clone(&grid), op.window, op.function).unwrap();
+        let singleton =
+            SingletonWindow::new(&rate, Some(FieldKind::Float), &grid).expect("singleton window");
+        let producer_root = singleton.producer.root();
+        let NativeExpr::Window {
+            op: producer_op, ..
+        } = &producer_root.expr
+        else {
+            panic!("the producer root is a window");
+        };
+        let mut producer = RangeEvaluator::try_new(
+            &schema,
+            producer_root.output.grid().unwrap().clone(),
+            producer_op.window,
+            producer_op.function,
+        )
+        .unwrap();
+        let NativeExpr::Window {
+            op: consumer_op, ..
+        } = &singleton.consumer.root().expr
+        else {
+            panic!("the consumer root is a window");
+        };
+        let singleton_schema = producer_root.output.samples().unwrap().clone();
+        let mut consumer = RangeEvaluator::try_new(
+            singleton_schema.as_ref(),
+            Arc::clone(&grid),
+            consumer_op.window,
+            consumer_op.function,
+        )
+        .unwrap();
+        let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+        let nan = f64::NAN;
+        for (timestamps, values) in [
+            (vec![0, 10_000, 20_000, 30_000], vec![1.0, 2.0, 3.0, 4.0]),
+            (vec![0, 10_000, 20_000, 30_000], vec![1.0, -2.0, nan, 4.0]),
+            (vec![0, 10_000, 20_000, 30_000], vec![1.0, 2.0, stale, 4.0]),
+            (vec![0], vec![1.0]),
+        ] {
+            let chunk = raw_chunk(&schema, timestamps, values);
+            let original_chunk = original
+                .push(&chunk)
+                .unwrap()
+                .expect("the original rate closes its series");
+            let producer_chunk = producer
+                .push(&chunk)
+                .unwrap()
+                .expect("the singleton rate closes its series");
+            let recovered = consumer
+                .push_series(&producer_chunk.series, true)
+                .unwrap()
+                .expect("the recovery window closes its series");
+            let original_values = chunk_values(&original_chunk);
+            let producer_values = chunk_values(&producer_chunk);
+            assert!(
+                producer_values.len() <= 1,
+                "the producer publishes one point per series: {producer_values:?}"
+            );
+            assert_same_bits(&chunk_values(&recovered), &original_values);
+            assert_same_bits(
+                &producer_values,
+                &original_values[..original_values.len().min(1)],
+            );
+        }
+    }
+
+    #[test]
+    fn singleton_window_is_the_root_producer_on_one_point() {
+        let grid = grid();
+        let tree = NativeTree::try_new(rate_window(&grid, anchored_window(2, 3))).unwrap();
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+        }];
+        assert!(
+            regional_placement(&tree, &routes, true)
+                .unwrap()
+                .expect("the root places in the region")
+                .at_root()
+        );
+        let frame_tags = vec!["host".to_string()];
+        let row_tags = with_row_name_column(tree.root(), frame_tags.clone());
+        let output_schema =
+            fused_output_schema(&["value".to_string()], &row_tags, "ts", FieldKind::Float).unwrap();
+        let expression = "rate(some_metric[2ms] @ end())";
+        let plan = evaluated_frame_stages(
+            Arc::from(expression),
+            tree,
+            raw_source(),
+            FusedSeriesBinding {
+                grid: Arc::clone(&grid),
+                time_index: "ts".to_string(),
+                tags: frame_tags.clone(),
+                metric_name: Some(Arc::from("some_metric")),
+            },
+            FusedOutputFormat::PlainRows,
+            Some(FieldKind::Float),
+            &grid,
+            output_schema,
+            &frame_tags,
+        )
+        .unwrap()
+        .expect("the root window stages a producer and rows consumer");
+        let consumer = fused_series(&plan);
+        let single = GridSpec {
+            start_ms: 0,
+            step_ms: 1,
+            len: 1,
+        };
+        assert_eq!(consumer.promql(), expression);
+        assert_eq!(consumer.format(), FusedOutputFormat::PlainRows);
+        assert_eq!(consumer.binding().grid.spec(), grid.spec());
+        let NativeExpr::Window { input, op } = &consumer.tree().root().expr else {
+            panic!("the rows consumer restores the grid with a window");
+        };
+        assert!(matches!(&input.expr, NativeExpr::Input(_)));
+        assert_eq!(op.function, RangeFunction::LastOverTime);
+        assert_eq!(op.window, anchored_window(1, 0));
+        assert_eq!(op.input_grid.as_ref().unwrap().spec(), single);
+        let [producer_plan] = consumer.children() else {
+            panic!("the rows consumer reads one producer");
+        };
+        let producer = fused_series(producer_plan);
+        assert_eq!(producer.promql(), expression);
+        assert_eq!(producer.format(), FusedOutputFormat::SeriesFrame);
+        assert_eq!(producer.binding().grid.spec(), single);
+
+        let plan = evaluated_frame_stages(
+            Arc::from(expression),
+            NativeTree::try_new(rate_window(&grid, anchored_window(2, 3))).unwrap(),
+            raw_source(),
+            FusedSeriesBinding {
+                grid: Arc::clone(&grid),
+                time_index: "ts".to_string(),
+                tags: frame_tags.clone(),
+                metric_name: Some(Arc::from("some_metric")),
+            },
+            FusedOutputFormat::SeriesFrame,
+            Some(FieldKind::Float),
+            &grid,
+            Arc::new(DFSchema::empty()),
+            &frame_tags,
+        )
+        .unwrap()
+        .expect("the fixed root stages a recovery consumer on the caller's promql");
+        let recovery = fused_series(&plan);
+        assert_eq!(recovery.promql(), expression);
+        let [producer_plan] = recovery.children() else {
+            panic!("the recovery reads one producer");
+        };
+        assert_eq!(fused_series(producer_plan).promql(), expression);
+
+        let expression = "rate(some_metric[2ms])";
+        let tree = NativeTree::try_new(rate_window(
+            &grid,
+            RangeWindow {
+                anchor_ms: None,
+                ..anchored_window(2, 3)
+            },
+        ))
+        .unwrap();
+        let plan = evaluated_frame_stages(
+            Arc::from(expression),
+            tree,
+            raw_source(),
+            FusedSeriesBinding {
+                grid: Arc::clone(&grid),
+                time_index: "ts".to_string(),
+                tags: frame_tags.clone(),
+                metric_name: Some(Arc::from("some_metric")),
+            },
+            FusedOutputFormat::SeriesFrame,
+            Some(FieldKind::Float),
+            &grid,
+            Arc::new(DFSchema::empty()),
+            &frame_tags,
+        )
+        .unwrap()
+        .expect("the normal root stages a producer on the caller's promql");
+        let producer = fused_series(&plan);
+        assert_eq!(producer.format(), FusedOutputFormat::SeriesFrame);
+        assert_eq!(producer.promql(), expression);
+    }
+
+    #[test]
+    fn regional_placement_cuts_an_anchored_window_into_one_point() {
+        let grid = grid();
+        let sum = NativeNode {
+            expr: NativeExpr::Aggregate {
+                input: Box::new(rate_window(&grid, anchored_window(2, 3))),
+                op: BoundAggregate {
+                    kind: AggregateKind::Sum,
+                    group: Grouping::By(Arc::from([])),
+                    stage: AggregateStage::Complete,
+                    field_kind: FieldKind::Float,
+                },
+            },
+            output: evaluated(&grid),
+        };
+        let tree = NativeTree::try_new(sum).unwrap();
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+        }];
+        let placement = regional_placement(&tree, &routes, true)
+            .unwrap()
+            .expect("the prefix is a regional cut");
+        assert!(!placement.at_root());
+        let mut children = vec![table_raw_source("some_metric")];
+        let mut source_tags = vec![vec!["host".to_string()]];
+        let frontend = placement
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &[(
+                    Some(Arc::from("some_metric")),
+                    "ts".to_string(),
+                    vec!["host".to_string()],
+                )],
+                &grid,
+                Some(FieldKind::Float),
+                |_, tags| Some(tags.first()?.clone()),
+            )
+            .unwrap()
+            .expect("the cut is a bare scan");
+        assert_eq!(frontend.root().output.grid().unwrap().spec(), grid.spec());
+        assert_eq!(source_tags, vec![vec!["host".to_string()]]);
+        let consumer = fused_series(&children[0]);
+        let single = GridSpec {
+            start_ms: 0,
+            step_ms: 1,
+            len: 1,
+        };
+        assert_eq!(consumer.format(), FusedOutputFormat::SeriesFrame);
+        assert_eq!(consumer.binding().grid.spec(), grid.spec());
+        let [producer_plan] = consumer.children() else {
+            panic!("the recovery consumer reads one producer");
+        };
+        let producer = fused_series(producer_plan);
+        assert_eq!(producer.binding().grid.spec(), single);
+        assert!(matches!(
+            producer.children().first(),
+            Some(LogicalPlan::TableScan(_))
+        ));
     }
 }
