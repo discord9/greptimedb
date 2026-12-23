@@ -2267,9 +2267,12 @@ async fn native_rows_and_names(
                             .enumerate()
                             .filter(|(index, column)| *index != value_index && column.name != "ts")
                             .filter_map(|(_, column)| {
-                                let values = batch.column_by_name(&column.name)?.as_ref();
-                                let values = cast(values, &DataType::Utf8).ok()?;
-                                let values = values.as_any().downcast_ref::<StringArray>()?;
+                                let values = batch
+                                    .column_by_name(&column.name)
+                                    .unwrap_or_else(|| panic!("no `{}` column", column.name))
+                                    .as_ref();
+                                let values = cast(values, &DataType::Utf8).unwrap();
+                                let values = values.as_any().downcast_ref::<StringArray>().unwrap();
                                 (!values.is_null(row))
                                     .then(|| format!("{}={}", column.name, values.value(row)))
                             })
@@ -22369,8 +22372,8 @@ async fn narthex_native_histograms_match_parquet() {
                     .enumerate()
                     .filter(|(i, f)| *i != time && *i != value && f.name() != "__name__")
                     .filter_map(|(i, f)| {
-                        let column = cast(batch.column(i), &DataType::Utf8).ok()?;
-                        let column = column.as_any().downcast_ref::<StringArray>()?;
+                        let column = cast(batch.column(i), &DataType::Utf8).unwrap();
+                        let column = column.as_any().downcast_ref::<StringArray>().unwrap();
                         column
                             .is_valid(row)
                             .then(|| format!("{}={}", f.name(), column.value(row)))
