@@ -41,11 +41,13 @@ use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
     RowSeriesSource, input_locality, tree_source_fields,
 };
+use crate::grid_series::METADATA_LABELS;
 use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series, samples_side,
+    BoundInput, BoundVectorOp, Grouping, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode,
+    NativeTree, NativeType, fused_output_tags, map_writes_only_fresh_ordinary_labels,
+    pointwise_input, reads_across_series, samples_side,
 };
 
 /// The planner's output tag columns for a node, given each source's tag columns.
@@ -92,14 +94,69 @@ pub struct SelectorRoute {
     pub keys_survive_metadata_drop: bool,
 }
 
+/// What a legal cut publishes relative to the cut below it: the grid points each series carries,
+/// the series it keeps and the value columns each point carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OutputCost {
+    /// Grid points each published series carries.
+    points: u64,
+    /// The series the cut keeps relative to the series below it.
+    series: SeriesCost,
+    /// Value columns each published point carries.
+    width: u64,
+}
+
+/// The series a legal cut keeps relative to the series below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SeriesCost {
+    /// The cut publishes no series, as a `k` below 1 ranking does.
+    Empty,
+    /// The cut may publish fewer series than the cut below it.
+    Reduced,
+    /// The cut publishes one series for each series below it.
+    Preserved,
+}
+
+impl OutputCost {
+    /// The cost of a cut that keeps every series and publishes `width` value columns per point on
+    /// `points` grid points.
+    pub(crate) fn preserved(points: u64, width: u64) -> Self {
+        Self {
+            points,
+            series: SeriesCost::Preserved,
+            width,
+        }
+    }
+
+    /// The cost of publishing `points` grid points of `width` value columns while keeping
+    /// `series`.
+    pub(crate) fn new(points: u64, series: SeriesCost, width: u64) -> Self {
+        Self {
+            points,
+            series,
+            width,
+        }
+    }
+
+    /// Whether this cut publishes no more than `other` does, ties included.
+    pub(crate) fn no_more_than(self, other: Self) -> bool {
+        self <= other
+    }
+
+    /// Whether this cut publishes strictly less than `other` does.
+    pub(crate) fn less_than(self, other: Self) -> bool {
+        self < other
+    }
+}
+
 /// A route-proven per-series prefix over one scan whose cut has not been placed yet: the prefix
 /// may still be cut at this node or on the chain below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EvaluatedPrefix {
     /// The scan the prefix reads.
     source: usize,
-    /// The fewest grid points any legal cut on the prefix has on its output grid so far.
-    points: u64,
+    /// The cheapest legal cut on the prefix so far.
+    cost: OutputCost,
     /// Chain steps below this node's own root where that cut stands; `0` for this node itself.
     boundary: u64,
 }
@@ -107,13 +164,18 @@ struct EvaluatedPrefix {
 impl EvaluatedPrefix {
     /// The prefix a pointwise node continues: a boundary at the child's own top moves up to this
     /// node, which keeps the grid, and one below it stays where it is.
-    fn continued(self) -> Self {
-        let boundary = if self.boundary == 0 {
-            0
+    fn continued(self, width: u64) -> Self {
+        if self.boundary == 0 {
+            Self {
+                cost: OutputCost { width, ..self.cost },
+                ..self
+            }
         } else {
-            self.boundary + 1
-        };
-        Self { boundary, ..self }
+            Self {
+                boundary: self.boundary + 1,
+                ..self
+            }
+        }
     }
 }
 
@@ -131,6 +193,41 @@ fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
         .is_some_and(|route| route.keys_survive_metadata_drop)
 }
 
+/// Whether `group` keeps every series whose runtime labels `tags` names in a group of its own.
+///
+/// `tags` is the conservative set of label names the input may report (`__name__` included for a
+/// named scan), or `None` when they are not derived. `keys_survive` states that the logical tags
+/// keep the scan's series distinct after a metadata-label drop. A grouping that may drop an
+/// ordinary label, or an underived label set, proves nothing and answers `false`.
+pub(crate) fn grouping_preserves_identities(
+    group: &Grouping,
+    tags: Option<&[String]>,
+    keys_survive: bool,
+) -> bool {
+    let Some(tags) = tags else {
+        return false;
+    };
+    let metadata = |tag: &str| METADATA_LABELS.contains(&tag);
+    match group {
+        Grouping::By(kept) => tags.iter().all(|tag| {
+            kept.iter().any(|name| name.as_ref() == tag.as_str()) || (metadata(tag) && keys_survive)
+        }),
+        // `without` always drops `__name__`, and drops the labels it lists.
+        Grouping::Without(dropped) => tags.iter().all(|tag| {
+            let removed = tag.as_str() == METRIC_NAME
+                || dropped.iter().any(|name| name.as_ref() == tag.as_str());
+            !removed || (metadata(tag) && keys_survive)
+        }),
+    }
+}
+
+/// The value columns a node publishes per point.
+fn output_width(node: &NativeNode) -> u64 {
+    node.output
+        .samples()
+        .map_or(0, |schema| schema.fields.len() as u64)
+}
+
 /// The prefix a node on an evaluated grid starts, with the boundary at its own output grid.
 fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
     node.output
@@ -138,7 +235,7 @@ fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
         .map_or(Placement::NotRegionLocal, |grid| {
             Placement::Evaluated(EvaluatedPrefix {
                 source,
-                points: grid.spec().len,
+                cost: OutputCost::preserved(grid.spec().len, output_width(node)),
                 boundary: 0,
             })
         })
@@ -146,20 +243,24 @@ fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
 
 /// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
 /// identities distinct. A value that reads no source has no stored identity to fold.
-fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute]) -> Placement {
+fn identity_preserving_placement(
+    placement: Placement,
+    routes: &[SelectorRoute],
+    width: u64,
+) -> Placement {
     match placement {
         Placement::DataFree => Placement::DataFree,
         Placement::Evaluated(prefix) if keys_survive(routes, prefix.source) => {
-            Placement::Evaluated(prefix.continued())
+            Placement::Evaluated(prefix.continued(width))
         }
         _ => Placement::NotRegionLocal,
     }
 }
 
 /// The prefix a node continues without changing the grid or the keys it carries.
-fn continued_placement(placement: Placement) -> Placement {
+fn continued_placement(placement: Placement, width: u64) -> Placement {
     match placement {
-        Placement::Evaluated(prefix) => Placement::Evaluated(prefix.continued()),
+        Placement::Evaluated(prefix) => Placement::Evaluated(prefix.continued(width)),
         other => other,
     }
 }
@@ -196,12 +297,14 @@ fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNod
 /// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
 /// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
 /// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
-/// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
-/// ranking over the frames it publishes. Returns `None` if there is no safe export; construction
-/// failures are errors.
+/// prefix as a candidate when it publishes less than the evaluated frame below it: the region ranks
+/// its own whole series and the frontend keeps the same ranking over the frames it publishes. A
+/// candidate that cannot reduce what the prefix publishes leaves the evaluated frame to the
+/// frontend. Returns `None` if there is no safe export; construction failures are errors.
 ///
-/// A subquery window over a per-series prefix joins the prefix when a region may run the window, so
-/// a chain of them cuts at the node whose output grid has the fewest grid points per series.
+/// A subquery window over a per-series prefix joins the prefix when a region may run the window and
+/// publishes no more than the cheapest legal cut below it, so a chain of them cuts at the node
+/// whose output cost is smallest, ties included.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
@@ -252,27 +355,47 @@ pub fn regional_placement(
                 )
             })
             && isolated_candidate_ranking(node)
+            && let NativeExpr::Vector { input, op } = &node.expr
+            && let BoundVectorOp::TopK { k, group, .. } = op
         {
-            let NativeExpr::Vector { op, .. } = &node.expr else {
-                unreachable!("a candidate ranking is a vector operation");
+            let series = if *k < 1.0 {
+                SeriesCost::Empty
+            } else if grouping_preserves_identities(
+                group,
+                fused_output_tags(input, source_tags).as_deref(),
+                keys_survive(routes, 0),
+            ) {
+                SeriesCost::Preserved
+            } else {
+                SeriesCost::Reduced
             };
-            let (child, _) = children
-                .into_iter()
-                .next()
-                .expect("a candidate ranking reads one input");
-            let candidate = NativeNode {
-                expr: node.expr.with_children(vec![child]),
-                output: node.output.clone(),
+            let cost = OutputCost::new(
+                node.output.grid().map_or(u64::MAX, |grid| grid.spec().len),
+                series,
+                output_width(node),
+            );
+            let Placement::Evaluated(prefix) = children[0].1 else {
+                unreachable!("a candidate ranking reads a placed prefix");
             };
-            let frontend = NativeNode {
-                expr: NativeExpr::Vector {
-                    input: Box::new(frame_input(0, &node.output)),
-                    op: op.clone(),
-                },
-                output: node.output.clone(),
-            };
-            cuts.push((0, candidate));
-            return (frontend, Placement::NotRegionLocal);
+            if cost.less_than(prefix.cost) {
+                let (child, _) = children
+                    .into_iter()
+                    .next()
+                    .expect("a candidate ranking reads one input");
+                let candidate = NativeNode {
+                    expr: node.expr.with_children(vec![child]),
+                    output: node.output.clone(),
+                };
+                let frontend = NativeNode {
+                    expr: NativeExpr::Vector {
+                        input: Box::new(frame_input(0, &node.output)),
+                        op: op.clone(),
+                    },
+                    output: node.output.clone(),
+                };
+                cuts.push((0, candidate));
+                return (frontend, Placement::NotRegionLocal);
+            }
         }
         let child_placement = |index: usize| {
             children
@@ -318,7 +441,7 @@ pub fn regional_placement(
                 _ => Placement::NotRegionLocal,
             },
             // A subquery window over an open per-series prefix stays with it when the region may run
-            // the window. `points` is the fewest grid points on any legal cut's output grid below:
+            // the window. The cost is the fewest grid points on any legal cut's output grid below:
             // a window whose output grid has no more grid points moves the cut up to itself, tie
             // included, and a wider output grid leaves the boundary where it is.
             NativeExpr::Window { op, .. } => match children[0].1 {
@@ -327,7 +450,8 @@ pub fn regional_placement(
                         && (!op.function.drops_metric_name()
                             || keys_survive(routes, prefix.source)) =>
                 {
-                    if op.output_grid.spec().len <= prefix.points {
+                    let cost = OutputCost::preserved(op.output_grid.spec().len, output_width(node));
+                    if cost.no_more_than(prefix.cost) {
                         placed_prefix(node, prefix.source)
                     } else {
                         Placement::Evaluated(EvaluatedPrefix {
@@ -347,13 +471,13 @@ pub fn regional_placement(
                     || (matches!(child, Placement::Evaluated(_))
                         && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
                 {
-                    identity_preserving_placement(child, routes)
+                    identity_preserving_placement(child, routes, output_width(node))
                 } else {
                     Placement::NotRegionLocal
                 }
             }
             NativeExpr::Timestamp { .. } => {
-                identity_preserving_placement(child_placement(0), routes)
+                identity_preserving_placement(child_placement(0), routes, output_width(node))
             }
             NativeExpr::ParameterizedMap { parameters, .. }
                 if parameters
@@ -361,7 +485,7 @@ pub fn regional_placement(
                     .enumerate()
                     .all(|(index, _)| child_placement(index + 1) == Placement::DataFree) =>
             {
-                identity_preserving_placement(child_placement(0), routes)
+                identity_preserving_placement(child_placement(0), routes, output_width(node))
             }
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
@@ -369,9 +493,11 @@ pub fn regional_placement(
                 match pointwise_input(&node.expr, |index, _| {
                     child_placement(index) == Placement::DataFree
                 }) {
-                    Some((index, _)) => {
-                        identity_preserving_placement(child_placement(index), routes)
-                    }
+                    Some((index, _)) => identity_preserving_placement(
+                        child_placement(index),
+                        routes,
+                        output_width(node),
+                    ),
                     None => Placement::NotRegionLocal,
                 }
             }
@@ -379,7 +505,7 @@ pub fn regional_placement(
                 child_placement(index) == Placement::DataFree
             })
             .map_or(Placement::NotRegionLocal, |(index, _)| {
-                continued_placement(child_placement(index))
+                continued_placement(child_placement(index), output_width(node))
             }),
             _ => Placement::NotRegionLocal,
         };
@@ -1638,7 +1764,7 @@ mod tests {
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        BoundScalar, BoundWindow, Grouping, InstantValue, MapOp,
+        BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
     };
     use crate::range_eval::{RangeFunction, RangeWindow};
     use crate::vector_match::{BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels};
@@ -1730,6 +1856,25 @@ mod tests {
             whole_series: true,
             keys_survive_metadata_drop: true,
         }
+    }
+
+    fn candidate_ranking(input: NativeNode, k: f64, top: bool, group: Grouping) -> NativeNode {
+        let grid = input
+            .output
+            .grid()
+            .expect("a candidate ranks an evaluated input")
+            .clone();
+        NativeNode {
+            expr: NativeExpr::Vector {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK { k, top, group },
+            },
+            output: evaluated(&grid),
+        }
+    }
+
+    fn tags(names: &[&str]) -> Vec<Vec<String>> {
+        vec![names.iter().map(|name| (*name).to_string()).collect()]
     }
 
     fn instant_on(input_grid: &Arc<EvalGrid>) -> NativeNode {
@@ -2502,6 +2647,280 @@ mod tests {
         assert!(
             matches!(gathered_inner.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
             "a wider output grid keeps the inner cut in a nested placement as well"
+        );
+    }
+
+    #[test]
+    fn regional_placement_prefers_the_evaluated_frame_to_a_redundant_grouped_ranking() {
+        let input_grid = grid();
+        let routes = [proven_route()];
+        let named_tags = tags(&["host", "__name__"]);
+        let cases = [
+            (
+                "topk by host",
+                1.0,
+                true,
+                Grouping::By(Arc::new(["host".into()])),
+            ),
+            (
+                "bottomk by host and name",
+                3.0,
+                false,
+                Grouping::By(Arc::new(["host".into(), "__name__".into()])),
+            ),
+            (
+                "topk without any label",
+                1.5,
+                true,
+                Grouping::Without(Arc::from([])),
+            ),
+        ];
+        for (name, k, top, group) in cases {
+            let node = candidate_ranking(instant_on(&input_grid), k, top, group.clone());
+            let placement = regional_placement(
+                &NativeTree::try_new(node).unwrap(),
+                &routes,
+                &named_tags,
+                true,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} places its evaluated prefix"));
+            assert!(!placement.at_root(), "{name}");
+            assert_eq!(placement.cuts.len(), 1, "{name}");
+            assert!(
+                matches!(placement.cuts[0].1.expr, NativeExpr::Instant { .. }),
+                "{name}: the evaluated prefix, not the ranking, is the cut"
+            );
+            let frontend = placement
+                .frontend
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} keeps the final ranking"));
+            assert!(
+                matches!(
+                    &frontend.root().expr,
+                    NativeExpr::Vector {
+                        input,
+                        op: BoundVectorOp::TopK { k: kept_k, top: kept_top, group: kept_group },
+                    } if *kept_k == k
+                        && *kept_top == top
+                        && *kept_group == group
+                        && matches!(input.expr, NativeExpr::Input(_))
+                ),
+                "{name}: the frontend keeps the same ranking over the frame"
+            );
+        }
+    }
+
+    #[test]
+    fn regional_placement_keeps_a_candidate_that_can_reduce_or_selects_nothing() {
+        let input_grid = grid();
+        let routes = [proven_route()];
+        let two_tags = tags(&["host", "zone"]);
+        let named_tags = tags(&["host", "__name__"]);
+        let cases = [
+            (
+                "topk by a proper subset",
+                1.0,
+                true,
+                Grouping::By(Arc::new(["host".into()])),
+                &two_tags,
+            ),
+            (
+                "topk ungrouped",
+                2.0,
+                true,
+                Grouping::By(Arc::from([])),
+                &two_tags,
+            ),
+            (
+                "topk without a key",
+                1.0,
+                true,
+                Grouping::Without(Arc::new(["host".into()])),
+                &two_tags,
+            ),
+            (
+                "topk below 1",
+                0.5,
+                true,
+                Grouping::By(Arc::new(["host".into()])),
+                &named_tags,
+            ),
+            (
+                "bottomk below 1",
+                0.0,
+                false,
+                Grouping::Without(Arc::from([])),
+                &named_tags,
+            ),
+        ];
+        for (name, k, top, group, source_tags) in cases {
+            let node = candidate_ranking(instant_on(&input_grid), k, top, group);
+            let placement = regional_placement(
+                &NativeTree::try_new(node).unwrap(),
+                &routes,
+                source_tags,
+                true,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} places"));
+            assert!(!placement.at_root(), "{name}");
+            assert_eq!(placement.cuts.len(), 1, "{name}");
+            assert!(
+                matches!(
+                    &placement.cuts[0].1.expr,
+                    NativeExpr::Vector { input, .. } if matches!(input.expr, NativeExpr::Instant { .. })
+                ),
+                "{name}: the candidate ranking is the regional cut"
+            );
+            let frontend = placement.frontend.as_ref().expect("final ranking stays");
+            assert!(
+                matches!(
+                    &frontend.root().expr,
+                    NativeExpr::Vector { input, op: BoundVectorOp::TopK { .. } }
+                        if matches!(input.expr, NativeExpr::Input(_))
+                ),
+                "{name}: the frontend ranks the candidate frame"
+            );
+        }
+    }
+
+    #[test]
+    fn regional_placement_is_conservative_for_unproved_or_derived_ranking_keys() {
+        let input_grid = grid();
+        let named_tags = tags(&["host", "__name__"]);
+        let route = |keys_survive| SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: keys_survive,
+        };
+
+        for (name, group) in [
+            ("by host", Grouping::By(Arc::new(["host".into()]))),
+            ("without no label", Grouping::Without(Arc::from([]))),
+        ] {
+            let node = candidate_ranking(instant_on(&input_grid), 1.0, true, group);
+            let placement = regional_placement(
+                &NativeTree::try_new(node).unwrap(),
+                &[route(false)],
+                &named_tags,
+                true,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} places"));
+            assert!(
+                matches!(
+                    placement.cuts.as_slice(),
+                    [(0, cut)] if matches!(cut.expr, NativeExpr::Vector { .. })
+                ),
+                "{name}: an unproved metadata drop keeps the candidate"
+            );
+        }
+
+        let node = candidate_ranking(
+            instant_on(&input_grid),
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into(), "__name__".into()])),
+        );
+        let placement = regional_placement(
+            &NativeTree::try_new(node).unwrap(),
+            &[route(false)],
+            &named_tags,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("a grouping that keeps every label places"));
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })
+            ),
+            "keeping every label leaves the evaluated frame"
+        );
+
+        let node = candidate_ranking(
+            instant_on(&input_grid),
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        );
+        let placement = regional_placement(
+            &NativeTree::try_new(node).unwrap(),
+            &[route(true)],
+            &[],
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("the prefix places"));
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)] if matches!(cut.expr, NativeExpr::Vector { .. })
+            ),
+            "missing runtime tags keep the candidate"
+        );
+
+        let mapped = map_over(instant_on(&input_grid));
+        let node = candidate_ranking(
+            mapped.clone(),
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        );
+        let placement = regional_placement(
+            &NativeTree::try_new(node).unwrap(),
+            &[route(true)],
+            &named_tags,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("a name-dropping prefix places"));
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)] if matches!(cut.expr, NativeExpr::Map { .. })
+            ),
+            "the evaluated map is the cut, not a ranking that cannot reduce"
+        );
+
+        let node = candidate_ranking(mapped, 1.0, true, Grouping::By(Arc::from([])));
+        let placement = regional_placement(
+            &NativeTree::try_new(node).unwrap(),
+            &[route(true)],
+            &named_tags,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("the map prefix places"));
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)] if matches!(cut.expr, NativeExpr::Vector { .. })
+            ),
+            "dropping the remaining ordinary label keeps the candidate"
+        );
+
+        let unnamed_tags = tags(&["host"]);
+        let node = candidate_ranking(
+            instant_on(&input_grid),
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into(), "synthetic".into()])),
+        );
+        let placement = regional_placement(
+            &NativeTree::try_new(node).unwrap(),
+            &[route(false)],
+            &unnamed_tags,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("the prefix places"));
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })
+            ),
+            "a synthetic grouping name drops no label"
         );
     }
 }
