@@ -125,6 +125,29 @@ fn run_plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
             return Err("scenario.remote_write.read_bench requires scenario.remote_write.storage.inspect = true".into());
         }
     }
+    if let Scenario::PromRemoteWriteThenQuery(s) = &case.scenario
+        && let Some(query) = &s.remote_write.concurrent_read_query
+    {
+        if query.trim().is_empty() {
+            return Err("scenario.remote_write.concurrent_read_query must not be empty".into());
+        }
+        if !s
+            .remote_write
+            .sample_chunk_size
+            .is_some_and(|size| size > 0 && size < s.remote_write.samples_per_series)
+        {
+            return Err(
+                "scenario.remote_write.concurrent_read_query requires 0 < sample_chunk_size < samples_per_series"
+                    .into(),
+            );
+        }
+        if s.remote_write.flush_every_sample_chunks != 1 {
+            return Err(
+                "scenario.remote_write.concurrent_read_query requires flush_every_sample_chunks = 1"
+                    .into(),
+            );
+        }
+    }
     if let Scenario::OtlpTraceLoad(s) = &case.scenario {
         if s.load.warmup_seconds >= s.load.duration_seconds.get() {
             return Err("scenario.load.warmup_seconds must be less than duration_seconds".into());

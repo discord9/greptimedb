@@ -199,15 +199,16 @@ before trusting the query measurements. Use
 the outer driver.
 
 For remote-write cases, `prepare-remote` also writes `prepare-remote.json` in the
-case work directory with per-target setup, remote-write, flush, and visibility
-results; `query-regression-summary.py` reads it to build the remote-write
-ingestion table.
+case work directory with per-target setup, remote-write, flush, visibility, and
+compaction results; `query-regression-summary.py` reads it to build the
+remote-write ingestion, compaction, and concurrent-read tables.
 `Samples/s` there is `samples_written / elapsed_seconds` from the helper summary:
-elapsed time includes client-side sample generation, compression, and HTTP sends
-but excludes setup SQL and the separate per-chunk `ADMIN FLUSH_TABLE` requests.
-Flush count and total flush latency (the sum of per-flush `latency_ms`) are
-separate `Flushes` and `Total flush latency ms` columns. Write-path numbers are
-observational for now; no throughput or flush-latency threshold is set.
+elapsed time includes client-side sample generation, compression, HTTP sends,
+and any `concurrent_read_query` wait, but excludes setup SQL and the separate
+per-chunk `ADMIN FLUSH_TABLE` requests. Flush count and total flush latency (the
+sum of per-flush `latency_ms`) are separate `Flushes` and `Total flush latency ms`
+columns. Write-path numbers are observational for now; no throughput or
+flush-latency threshold is set.
 
 Remote-write cases can opt into
 `scenario.remote_write.expected_sst_format = "flat"` or `"narthex"`. After
@@ -224,6 +225,36 @@ live-file-only count.
 This extension/byte check is distinct from `[scenario.remote_write.storage]`,
 which parses Parquet footers and can check columns, encodings, and sizes before
 read-bench.
+
+Three further `[scenario.remote_write]` fields are opt-in:
+
+- `concurrent_read_query` names a native `TQL ANALYZE` query over the first
+  chunk and requires time-chunked ingestion
+  (`0 < sample_chunk_size < samples_per_series`) with
+  `flush_every_sample_chunks = 1`. Starting with the second chunk, one real
+  remote-write POST at the middle of each chunk's POST batches runs concurrently
+  with two copies of that query. The three requests' client-side intervals must
+  have a positive, non-empty intersection, the reads must return non-empty
+  results, and the write duration includes waiting for both reads. The summary
+  reports request count, median read latency, minimum overlap, and minimum
+  returned rows.
+- `compact_window_seconds` runs a post-write `strict_window` compaction for the
+  configured window in seconds; cases using it omit the setup
+  `ADMIN COMPACT_TABLE` and set `'compaction.twcs.trigger_file_num'='100'` in
+  both target setups. The visible data region's
+  `information_schema.ssts_manifest` file count must decrease, the physical
+  sample row count before and after must be equal, and the main logical metric
+  row count is revalidated afterwards. Compaction report bytes are data-file
+  bytes only, excluding index bytes. After compaction, the largest file row
+  count must exceed both the pre-compaction largest file row count and the total
+  seeded rows, so merging only small or seed files does not pass.
+- `restart_datanode_before_measure = true` restarts each target's datanode after
+  `prepare-remote` and before `measure`. The summary compares the first TQL
+  query's successful validation sample with that query's same-name warm
+  measurement median; this is not an OS cold-cache measurement. When the first
+  query sets `require_native = true`, that same first validation query must be
+  native and report `Total rows > 0`; a failed first query is not reported as a
+  valid latency.
 
 ### Frontend rollup cache configuration
 
@@ -265,9 +296,10 @@ time. For each chunk, `prepare-remote` invokes `query_perf_fixture prom-remote-w
 same series cardinality but a shorter `--samples-per-series` and an advanced
 `--start-unix-millis`. `flush_every_sample_chunks` controls periodic
 `ADMIN FLUSH_TABLE('<physical_table>')` calls; with `flush_every_sample_chunks = 1`,
-each time chunk is flushed separately. The final visible SST/file-range layout is
-still determined by the storage engine's normal compaction policy, so cases that
-need multi-window file distribution should span multiple compaction windows. If
+each time chunk is flushed separately. Without `compact_window_seconds`, the
+final visible SST/file-range layout is still determined by the storage engine's
+normal compaction policy, so cases that need multi-window file distribution
+should span multiple compaction windows. If
 `sample_chunk_size` is omitted, the runner keeps the older single-helper-invocation
 behavior and flushes once at the end.
 
@@ -330,17 +362,17 @@ table, with the same `on_physical_table` logical metric table. Each target in a
 case runs identical setup SQL, so one case compares base and candidate on one
 format; the nightly group runs both cases. All three read/write cases set
 `expected_sst_format` to match their physical format (`flat` for
-`flat_read_write`, `narthex` for both Narthex cases). Remote-write writes 512
-series × 240 samples at a 15s step as four 60-sample chunks, flushing after
-every chunk. All data comes from Prometheus remote-write. Ingestion and the
-per-chunk flushes finish in the prepare phase, and the 12 timed
-`TQL ANALYZE VERBOSE FORMAT JSON` queries then read that data, from instant
-selectors and 5m-window expressions through the full ~1h range; no reads are
-timed during ingestion, and no OS cache is dropped. Every query sets
+`flat_read_write`, `narthex` for both Narthex cases). Each routine case
+remote-writes 512 series × 240 samples at a 15s step as four 60-sample chunks,
+flushing after every chunk; all data comes from Prometheus remote-write. In both
+routine cases ingestion and the per-chunk flushes finish in the prepare phase,
+and the 12 timed `TQL ANALYZE VERBOSE FORMAT JSON` queries then read that data,
+from instant selectors and 5m-window expressions through the full ~1h range; no
+reads are timed during ingestion, and no OS cache is dropped. Every query sets
 `require_native = true`, so both targets must answer on the native PromQL route;
 each runs two warmups and seven measured iterations, and fails on
 `max_candidate_latency_regression_pct = 100` (a 2× median slowdown ceiling). The
-cases do not configure `[scenario.remote_write.storage]` (Parquet footer
+routine cases do not configure `[scenario.remote_write.storage]` (Parquet footer
 inspection) or read-bench, and make no file-count or compaction assertion beyond
 that extension/byte check.
 
@@ -349,18 +381,20 @@ Narthex-only variant: 8192 series × 720 samples at a 15s step as six 120-sample
 chunks flushed per chunk, plus SQL-seeded `http_errors_total` and
 `http_request_duration_seconds_bucket` metrics used by two of its eight native
 queries. Its queries span instant through the full ~3h range. Its setup SQL
-inserts those fixtures, runs `ADMIN FLUSH_TABLE`, and issues an
-`ADMIN COMPACT_TABLE` request before ingestion; those setup statements are not
-part of the query timing. It uses the same two-warmup, seven-iteration,
+inserts those fixtures and runs `ADMIN FLUSH_TABLE`; those setup statements are
+not part of the query timing. It enables the three opt-in fields above:
+`concurrent_read_query`, `compact_window_seconds = 86400`, and
+`restart_datanode_before_measure = true`; the other cases and the scheduled
+nightly group leave them unset. It uses the same two-warmup, seven-iteration,
 100% ceiling settings as the routine cases and is in the on-demand `heavy`
 group.
 
 All three cases set `max_batch_rows` under `[scenario.remote_write.prom_store]`
 to one POST's row count (7,680 for the routine cases and 61,440 for the heavy
 case) so a single POST triggers the batch flush instead of waiting for the 1s
-`pending_rows_flush_interval` timer. The routine cases also raise the shared
-TWCS compaction trigger by setting `'compaction.twcs.trigger_file_num'='100'` on
-the physical metric table to keep auto-compaction from perturbing query timing.
+`pending_rows_flush_interval` timer. All three cases also set
+`'compaction.twcs.trigger_file_num'='100'` in both target setups on the physical
+metric table to keep auto-compaction from perturbing query timing.
 
 `nightly` is a selector for the local driver and the scheduled nightly workflow,
 not a PR slash-command token: `/query-regression` accepts `all`, `heavy`, or
@@ -668,7 +702,8 @@ replaces the fixture's exact region prefix in each target data home.
 
 For `prom_remote_write_then_query`, it renders one frontend configuration per
 target with `render-remote-config --target <target>`, starts both clusters, runs
-`prepare-remote` and `measure`, stops both datanodes, then runs
+`prepare-remote` and `measure` (restarting each datanode between them when
+`restart_datanode_before_measure = true`), stops both datanodes, then runs
 `finalize-remote`. Finalization owns the opt-in SST format check, storage
 inspection, and read-bench against the quiescent data homes. Both paths write
 `query-regression-report.json` in the case work directory and always clean up

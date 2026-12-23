@@ -40,9 +40,7 @@ class RemoteWriteLifecycleTest(unittest.TestCase):
         self.args = type("Args", (), {"http_timeout": "1"})()
         self.ports = list(range(10000, 10016))
 
-    def test_measure_report_is_finalized_after_datanodes_stop(self) -> None:
-        events: list[str] = []
-
+    def run_remote(self, events: list[str], *, restart: bool = False, fail_restart: bool = False):
         def run(command, **_kwargs):
             phase = command[1]
             events.append(phase)
@@ -53,6 +51,8 @@ class RemoteWriteLifecycleTest(unittest.TestCase):
 
         def start(target, component, _procs):
             events.append(f"start:{target.name}:{component}")
+            if fail_restart and "prepare-remote" in events and (target.name, component) == ("base", "datanode"):
+                raise RuntimeError("restart exploded")
 
         def stop(target, component, _procs):
             events.append(f"stop:{target.name}:{component}")
@@ -64,21 +64,69 @@ class RemoteWriteLifecycleTest(unittest.TestCase):
             patch.object(runner, "stop_component", side_effect=stop),
             patch.object(runner.subprocess, "run", side_effect=run),
         ):
-            self.assertEqual(
-                runner.run_remote_case(
-                    self.args, Path("case.toml"), Path(tmpdir), Path("base"), Path("candidate"), Path("fixture"), Path("runner")
-                ),
-                0,
+            status = runner.run_remote_case(
+                self.args, Path("case.toml"), Path(tmpdir), Path("base"), Path("candidate"), Path("fixture"), Path("runner"),
+                restart_datanode_before_measure=restart,
             )
-            self.assertTrue((Path(tmpdir) / "query-regression-report.json").exists())
+            report_exists = (Path(tmpdir) / "query-regression-report.json").exists()
+        return status, report_exists
 
+    def test_measure_report_is_finalized_after_datanodes_stop(self) -> None:
+        events: list[str] = []
+        status, report_exists = self.run_remote(events)
+        self.assertEqual(status, 0)
+        self.assertTrue(report_exists)
         measure = events.index("measure")
         finalize = events.index("finalize-remote")
+        self.assertEqual(events[events.index("prepare-remote") + 1:measure], [])
         self.assertLess(measure, events.index("stop:base:datanode"))
         self.assertLess(events.index("stop:base:datanode"), finalize)
         self.assertLess(events.index("stop:candidate:datanode"), finalize)
         self.assertIn("stop:base:frontend", events[finalize + 1:])
         self.assertIn("stop:candidate:metasrv", events[finalize + 1:])
+
+    def test_restart_datanode_before_measure_is_opt_in(self) -> None:
+        events: list[str] = []
+        self.assertEqual(self.run_remote(events, restart=True)[0], 0)
+        prepare = events.index("prepare-remote")
+        measure = events.index("measure")
+        finalize = events.index("finalize-remote")
+        self.assertEqual(
+            events[prepare + 1:measure],
+            ["stop:base:datanode", "start:base:datanode", "stop:candidate:datanode", "start:candidate:datanode"],
+        )
+        self.assertEqual(events[measure + 1:finalize], ["stop:base:datanode", "stop:candidate:datanode"])
+        self.assertIn("stop:base:frontend", events[finalize + 1:])
+        self.assertIn("stop:candidate:metasrv", events[finalize + 1:])
+
+    def test_restart_failure_still_cleans_up(self) -> None:
+        events: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "restart exploded"):
+            self.run_remote(events, restart=True, fail_restart=True)
+        self.assertIn("prepare-remote", events)
+        self.assertNotIn("measure", events)
+        for component in ("datanode", "frontend", "metasrv"):
+            self.assertIn(f"stop:base:{component}", events)
+            self.assertIn(f"stop:candidate:{component}", events)
+
+    def test_run_case_passes_restart_flag_from_remote_write_plan(self) -> None:
+        args = SimpleNamespace(
+            cargo_profile="nightly", base_src=Path("base-src"), candidate_src=Path("candidate-src"),
+            base_bin=Path("base-bin"), candidate_bin=Path("candidate-bin"),
+            fixture_generator=Path("fixture-generator"), runner=Path("runner"),
+        )
+        for raw, expected in ((True, True), (False, False), (None, False)):
+            remote_write = {"metric": "metric"}
+            if raw is not None:
+                remote_write["restart_datanode_before_measure"] = raw
+            plan = {"scenario": {"kind": "prom_remote_write_then_query", "remote_write": remote_write}}
+            with (
+                self.subTest(restart=raw),
+                patch.object(runner, "load_plan", return_value=plan),
+                patch.object(runner, "run_remote_case", return_value=0) as run_remote,
+            ):
+                self.assertEqual(runner.run_case(args, Path("case.toml"), Path("work")), 0)
+                self.assertEqual(run_remote.call_args.kwargs, {"restart_datanode_before_measure": expected})
 
     def test_phase_exception_still_cleans_up_without_processes_or_network(self) -> None:
         events: list[str] = []

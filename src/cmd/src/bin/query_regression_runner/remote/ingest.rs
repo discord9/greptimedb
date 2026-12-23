@@ -20,10 +20,12 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use crate::query_regression_runner::measure::native_nonempty_rows;
 use crate::query_regression_runner::model::{PromStore, PromqlRollupCache, RemoteWrite};
 use crate::query_regression_runner::plan::normalized_remote_write;
 use crate::query_regression_runner::sql::{
-    extract_count_value, http_post_sql, sql_ident, sql_string, value_f64, value_u64,
+    extract_count_value, http_post_sql, native_promql_hint, sql_ident, sql_string, value_f64,
+    value_u64,
 };
 use crate::query_regression_runner::{
     PrepareRemoteArgs, RemoteTarget, RenderRemoteConfigArgs, Result,
@@ -159,7 +161,7 @@ async fn prepare_remote_target(
         remote.visibility_timeout_seconds,
     )
     .await?;
-    Ok(json!({
+    let mut report = json!({
         "name": name,
         "create_database": create_database,
         "setup_sql": setup,
@@ -167,7 +169,22 @@ async fn prepare_remote_target(
         "flushes": flushes,
         "visibility": visibility,
         "status": "ok",
-    }))
+    });
+    if let Some(window) = remote.compact_window_seconds {
+        report["compaction"] =
+            super::storage::compact_after_write(client, port, remote, window.get()).await?;
+        let visibility = poll_expected_count(
+            client,
+            port,
+            &remote.metric,
+            &remote.database,
+            expected_rows,
+            remote.visibility_timeout_seconds,
+        )
+        .await?;
+        report["compaction"]["visibility"] = visibility;
+    }
+    Ok(report)
 }
 
 async fn run_setup_sql(
@@ -333,11 +350,65 @@ fn run_remote_write(
         "stdout": stdout,
         "stderr": stderr,
     });
-    match serde_json::from_str(result["stdout"].as_str().unwrap_or_default()) {
-        Ok(summary) => result["summary"] = summary,
+    let concurrent = concurrent_read_query(remote, chunk).is_some();
+    match serde_json::from_str::<Value>(result["stdout"].as_str().unwrap_or_default()) {
+        Ok(mut summary) => {
+            if concurrent {
+                let reads = summary
+                    .as_object_mut()
+                    .and_then(|summary| summary.remove("concurrent_reads"));
+                result["concurrent_reads"] = compact_concurrent_reads(reads)?;
+                result["stdout"] = Value::String(serde_json::to_string(&summary)?);
+            }
+            result["summary"] = summary;
+        }
+        Err(_) if concurrent => {
+            return Err("remote-write generator concurrent-read output was not JSON".into());
+        }
         Err(_) => result["summary_parse_error"] = result["stdout"].clone(),
     }
     Ok(result)
+}
+
+fn compact_concurrent_reads(reads: Option<Value>) -> Result<Value> {
+    let Some(Value::Array(reads)) = reads else {
+        return Err("remote-write generator reported no concurrent_reads".into());
+    };
+    if reads.len() != 2 {
+        return Err(format!("expected 2 concurrent reads, got {}", reads.len()).into());
+    }
+    let mut compact = Vec::with_capacity(reads.len());
+    for (index, read) in reads.iter().enumerate() {
+        let latency_ms = value_f64(read.get("latency_ms"))
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| format!("concurrent read {index} has invalid latency_ms"))?;
+        let overlap_ms = value_f64(read.get("overlap_ms"))
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| format!("concurrent read {index} has no positive overlap_ms"))?;
+        let response = read
+            .get("response")
+            .filter(|response| !response.is_null())
+            .ok_or_else(|| format!("concurrent read {index} has no response"))?;
+        if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+            return Err(format!("concurrent read {index} failed: {error}").into());
+        }
+        let total_rows = native_nonempty_rows(response)
+            .map_err(|reason| format!("concurrent read {index}: {reason}"))?;
+        compact.push(
+            json!({"latency_ms": latency_ms, "overlap_ms": overlap_ms, "total_rows": total_rows}),
+        );
+    }
+    Ok(Value::Array(compact))
+}
+
+fn concurrent_read_query<'a>(
+    remote: &'a RemoteWrite,
+    chunk: Option<&SampleChunk>,
+) -> Option<&'a str> {
+    remote
+        .concurrent_read_query
+        .as_deref()
+        .filter(|_| chunk.is_some_and(|chunk| chunk.index > 1))
 }
 
 fn remote_write_command(
@@ -413,6 +484,16 @@ fn remote_write_command(
         command.extend([
             "--value-total-samples-per-series".to_string(),
             total_samples_per_series.to_string(),
+        ]);
+    }
+    if let Some(query) = concurrent_read_query(remote, chunk) {
+        command.extend([
+            "--concurrent-read-query".to_string(),
+            query.to_string(),
+            "--concurrent-read-url".to_string(),
+            format!("http://127.0.0.1:{port}/v1/sql"),
+            "--concurrent-read-hints".to_string(),
+            native_promql_hint(),
         ]);
     }
     command
@@ -662,9 +743,8 @@ mod tests {
         assert!(requests[1].contains("sql=invalid+SQL"));
     }
 
-    #[test]
-    fn schedules_remote_sample_chunks_and_flushes() {
-        let remote = RemoteWrite {
+    fn remote_write() -> RemoteWrite {
+        RemoteWrite {
             database: "public".to_string(),
             metric: "metric".to_string(),
             physical_table: "physical".to_string(),
@@ -680,6 +760,8 @@ mod tests {
             visibility_timeout_seconds: 30,
             base_setup_sql: Vec::new(),
             candidate_setup_sql: Vec::new(),
+            concurrent_read_query: None,
+            compact_window_seconds: None,
             prom_store: PromStore {
                 pending_rows_flush_interval: "1s".to_string(),
                 max_batch_rows: 1,
@@ -701,7 +783,12 @@ mod tests {
             },
             storage: None,
             read_bench: None,
-        };
+        }
+    }
+
+    #[test]
+    fn schedules_remote_sample_chunks_and_flushes() {
+        let remote = remote_write();
         let chunks = sample_chunks(&remote).unwrap().unwrap();
         assert_eq!(
             chunks,
@@ -730,5 +817,75 @@ mod tests {
             scheduled_flushes(&chunks, remote.flush_every_sample_chunks),
             vec![(2, "periodic"), (3, "final")]
         );
+    }
+
+    #[test]
+    fn concurrent_read_command_args_are_opt_in() {
+        let mut remote = remote_write();
+        let query = "TQL ANALYZE VERBOSE FORMAT JSON (0, 10, '5s') m";
+        remote.concurrent_read_query = Some(query.to_string());
+        let chunks = sample_chunks(&remote).unwrap().unwrap();
+        let path = std::path::Path::new("fixture");
+        let plain = remote_write_command(path, 4000, &remote, Some(&chunks[0]));
+        assert!(!plain.iter().any(|arg| arg.starts_with("--concurrent-read")));
+        let args = remote_write_command(path, 4000, &remote, Some(&chunks[1]));
+        let value = |flag: &str| args[args.iter().position(|arg| arg == flag).unwrap() + 1].clone();
+        assert_eq!(value("--concurrent-read-query"), query);
+        assert_eq!(
+            value("--concurrent-read-url"),
+            "http://127.0.0.1:4000/v1/sql"
+        );
+        assert_eq!(value("--concurrent-read-hints"), native_promql_hint());
+    }
+
+    fn body(rows: &str) -> Value {
+        plan_body("FusedSeriesExec", rows)
+    }
+
+    fn plan_body(plan: &str, rows: &str) -> Value {
+        let plan = json!({"name": plan, "children": []});
+        json!({"data": [
+            {"stage": 0, "node": 0, "plan": plan.to_string()},
+            {"plan": rows},
+        ]})
+    }
+
+    fn read(latency_ms: f64, overlap_ms: f64, response: Value) -> Value {
+        json!({"latency_ms": latency_ms, "overlap_ms": overlap_ms, "response": response})
+    }
+
+    #[test]
+    fn concurrent_reads_compact_to_native_non_empty_results() {
+        let compact = compact_concurrent_reads(Some(json!([
+            read(5.0, 4.0, body("Total rows: 8192")),
+            read(6.0, 3.0, body("Total rows: 128")),
+        ])))
+        .unwrap();
+        assert_eq!(
+            json!([
+                {"latency_ms": 5.0, "overlap_ms": 4.0, "total_rows": 8192},
+                {"latency_ms": 6.0, "overlap_ms": 3.0, "total_rows": 128},
+            ]),
+            compact
+        );
+        let native = || read(1.0, 1.0, body("Total rows: 4"));
+        let with = |read: Value| Some(json!([read, native()]));
+        let reject = |name: &str, reads: Option<Value>| {
+            assert!(compact_concurrent_reads(reads).is_err(), "{name}");
+        };
+        reject("missing", None);
+        reject("single", Some(json!([native()])));
+        reject("no response", with(read(1.0, 1.0, Value::Null)));
+        reject("bad latency", with(read(-1.0, 1.0, body("Total rows: 4"))));
+        reject("no overlap", with(read(1.0, 0.0, body("Total rows: 4"))));
+        reject(
+            "response error",
+            with(read(1.0, 1.0, json!({"error": "boom"}))),
+        );
+        reject(
+            "legacy route",
+            with(read(1.0, 1.0, plan_body("MergeScanExec", "Total rows: 4"))),
+        );
+        reject("zero rows", with(read(1.0, 1.0, body("Total rows: 0"))));
     }
 }

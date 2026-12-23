@@ -131,6 +131,12 @@ pub(super) struct PromRemoteWritePlan {
     pub(super) storage: Option<StorageConfig>,
     #[serde(default)]
     pub(super) read_bench: Option<ReadBenchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) restart_datanode_before_measure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) concurrent_read_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) compact_window_seconds: Option<NonZeroU64>,
 }
 
 pub(super) fn default_database() -> String {

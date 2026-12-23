@@ -116,6 +116,28 @@ def render_remote(
     return result.stdout
 
 
+def restart_report(
+    restart: bool,
+    queries: list[dict] | None = None,
+    targets: list[dict] | None = None,
+) -> dict:
+    return {
+        "status": "ok",
+        "case": {"name": "narthex_read_write_heavy"},
+        "scenario": {
+            "kind": "prom_remote_write_then_query",
+            "remote_write": {"restart_datanode_before_measure": restart},
+        },
+        "queries": queries or [],
+        "targets": targets or [],
+        "thresholds": [],
+    }
+
+
+def reads_target(*chunks: list[dict]) -> dict:
+    return {"remote_write": {"chunks": [{"concurrent_reads": chunk} for chunk in chunks]}}
+
+
 class RemoteWriteSummaryTest(unittest.TestCase):
     def test_chunked_aggregate(self) -> None:
         def target(elapsed: float, latencies: list[float]) -> dict:
@@ -244,6 +266,127 @@ class RemoteWriteSummaryTest(unittest.TestCase):
         })
         self.assertIn("| candidate | narthex | failed | N/A | N/A | N/A | N/A | N/A |", failed)
         self.assertIn("- `candidate`: I/O error \\| read failed", failed)
+
+    def test_concurrent_reads_table(self) -> None:
+        output = render_remote(
+            reads_target(
+                [
+                    {"latency_ms": 20.0, "total_rows": 512, "overlap_ms": 4.0},
+                    {"latency_ms": 10.0, "total_rows": 128, "overlap_ms": 1.5},
+                ],
+                [{"latency_ms": 30.0, "total_rows": 256, "overlap_ms": 2.5}],
+            ),
+            reads_target(
+                [
+                    {"latency_ms": 12.0, "total_rows": 512, "overlap_ms": 3.0},
+                    {"latency_ms": 14.0, "total_rows": 256, "overlap_ms": 2.0},
+                ]
+            ),
+        )
+        self.assertIn("### Concurrent reads", output)
+        self.assertIn("| base | 3 | 20.00 | 1.50 | 128 |", output)
+        self.assertIn("| candidate | 2 | 13.00 | 2.00 | 256 |", output)
+        self.assertNotIn("### First query after datanode restart", output)
+
+    def test_concurrent_reads_missing_data(self) -> None:
+        self.assertNotIn("### Concurrent reads", render_remote())
+        legacy = render_remote({"remote_write": {"chunks": [{"summary": {}}]}}, None)
+        self.assertNotIn("### Concurrent reads", legacy)
+        empty = render_remote(reads_target([]), reads_target([]))
+        self.assertNotIn("### Concurrent reads", empty)
+        partial = render_remote(
+            reads_target([{"latency_ms": 9.0, "overlap_ms": 1.0}]),
+            reads_target([{"latency_ms": 5.0, "overlap_ms": -1.0, "total_rows": 1.5}]),
+        )
+        self.assertIn("| base | 1 | 9.00 | 1.00 | N/A |", partial)
+        self.assertIn("| candidate | 1 | 5.00 | N/A | N/A |", partial)
+        single = render_remote(
+            reads_target([{"latency_ms": 8.0, "total_rows": 64, "overlap_ms": 2.0}]),
+            None,
+        )
+        self.assertIn("| base | 1 | 8.00 | 2.00 | 64 |", single)
+        self.assertIn("| candidate | N/A | N/A | N/A | N/A |", single)
+
+    def test_compaction_table(self) -> None:
+        self.assertNotIn("### Compaction", render_remote())
+        output = render_remote(
+            {
+                "compaction": {
+                    "before": {"files": 3, "bytes": 4096, "sample_rows": 120},
+                    "after": {"files": 1, "bytes": 1024, "sample_rows": 120},
+                    "latency_ms": 250.5,
+                }
+            },
+            None,
+        )
+        self.assertIn("### Compaction", output)
+        self.assertIn("| base | 3 | 1 | 4096 | 1024 | 120 | 120 | 250.50 |", output)
+        self.assertIn("| candidate | N/A | N/A | N/A | N/A | N/A | N/A | N/A |", output)
+        partial = render_remote({}, {"compaction": {"before": {"files": 2}, "latency_ms": None}})
+        self.assertIn("| base | N/A | N/A | N/A | N/A | N/A | N/A | N/A |", partial)
+        self.assertIn("| candidate | 2 | N/A | N/A | N/A | N/A | N/A | N/A |", partial)
+
+    def test_first_query_after_datanode_restart(self) -> None:
+        sql = "SELECT 1"
+        output = render_remote(
+            report_data=restart_report(
+                True,
+                queries=[{"name": "first_query", "query": sql}],
+                targets=[
+                    {
+                        "name": "base",
+                        "validation": [
+                            {"sql": sql, "ok": False, "latency_ms": 1.0},
+                            {"sql": sql, "ok": True, "latency_ms": 800.0},
+                        ],
+                        "measurements": [
+                            {"name": "other_query", "latency_ms_median": 999.0},
+                            {"name": "first_query", "latency_ms_median": 40.0},
+                        ],
+                    },
+                    {
+                        "name": "candidate",
+                        "validation": [
+                            {"sql": "SHOW CREATE TABLE t", "ok": True, "latency_ms": 5.0},
+                            {"sql": sql, "ok": True, "latency_ms": 600.0},
+                        ],
+                        "measurements": [{"name": "first_query", "latency_ms_median": 35.0}],
+                    },
+                ],
+            )
+        )
+        self.assertIn("### First query after datanode restart", output)
+        self.assertIn("First query ms (first_query)", output)
+        self.assertIn("| base | N/A | 40.00 |", output)
+        self.assertIn("| candidate | 600.00 | 35.00 |", output)
+        self.assertNotIn("800.00", output)
+        self.assertNotIn("cold cache", output.lower())
+        self.assertNotIn("### Concurrent reads", output)
+
+    def test_first_query_restart_missing_data(self) -> None:
+        self.assertNotIn("### First query after datanode restart", render_remote())
+        query = {"name": "first_query", "query": "SELECT 1"}
+        disabled = render_remote(report_data=restart_report(False, queries=[query]))
+        self.assertNotIn("### First query after datanode restart", disabled)
+        partial = render_remote(
+            report_data=restart_report(
+                True,
+                queries=[query],
+                targets=[
+                    {
+                        "name": "base",
+                        "validation": [{"sql": "SELECT 1", "ok": True}],
+                    },
+                    {
+                        "name": "candidate",
+                        "validation": [{"sql": "SELECT 1", "ok": True, "latency_ms": 12.0}],
+                        "measurements": [{"name": "different_query"}],
+                    },
+                ],
+            )
+        )
+        self.assertIn("| base | N/A | N/A |", partial)
+        self.assertIn("| candidate | 12.00 | N/A |", partial)
 
 
 if __name__ == "__main__":

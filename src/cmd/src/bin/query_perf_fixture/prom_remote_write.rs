@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::{Duration, Instant};
+
 use clap::Args as ClapArgs;
 use prost::Message;
-use serde_json::json;
+use serde_json::{Value, json};
 use servers::prom_store::snappy_compress;
 
 use crate::query_perf_fixture::case::ValuePattern;
@@ -63,21 +65,44 @@ pub(super) struct PromRemoteWriteArgs {
     value_sample_offset: u64,
     #[arg(long)]
     value_total_samples_per_series: Option<u64>,
+    #[arg(long, requires_all = ["concurrent_read_url", "concurrent_read_hints"])]
+    concurrent_read_query: Option<String>,
+    #[arg(long, requires = "concurrent_read_query")]
+    concurrent_read_url: Option<String>,
+    #[arg(long, requires = "concurrent_read_url")]
+    concurrent_read_hints: Option<String>,
 }
 
 pub(super) async fn run_prom_remote_write(
     args: PromRemoteWriteArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use api::prom_store::remote::WriteRequest;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(args.timeout_seconds))
+        .timeout(Duration::from_secs(args.timeout_seconds))
         .build()?;
+    let concurrent_read = match (
+        args.concurrent_read_query.as_deref(),
+        args.concurrent_read_url.as_deref(),
+        args.concurrent_read_hints.as_deref(),
+    ) {
+        (Some(query), Some(url), Some(hints)) => Some((query, url, hints)),
+        (None, None, None) => None,
+        _ => {
+            return Err(
+                "--concurrent-read-query, --concurrent-read-url and --concurrent-read-hints must be provided together"
+                    .into(),
+            );
+        }
+    };
+    let chunk_series_count = args.chunk_series_count.max(1);
+    let batch_count = args.series_count.div_ceil(chunk_series_count);
     let mut batches = 0_u64;
     let mut rows = 0_u64;
     let mut http_statuses = Vec::new();
-    for first in (0..args.series_count).step_by(args.chunk_series_count.max(1) as usize) {
-        let last = (first + args.chunk_series_count.max(1)).min(args.series_count);
+    let mut concurrent_reads = Vec::new();
+    for first in (0..args.series_count).step_by(chunk_series_count as usize) {
+        let last = (first + chunk_series_count).min(args.series_count);
         let timeseries = (first..last)
             .map(|series_idx| make_prom_series(&args, series_idx))
             .collect::<Vec<_>>();
@@ -92,12 +117,50 @@ pub(super) async fn run_prom_remote_write(
             }
             .encode_to_vec(),
         )?;
-        let response = client
-            .post(&args.endpoint)
-            .header("Content-Encoding", "snappy")
-            .body(body)
-            .send()
-            .await?;
+        let write = async {
+            let started = Instant::now();
+            let response = client
+                .post(&args.endpoint)
+                .header("Content-Encoding", "snappy")
+                .body(body)
+                .send()
+                .await?;
+            Ok::<_, reqwest::Error>((started, Instant::now(), response))
+        };
+        let response = if let Some((query, url, hints)) =
+            concurrent_read.filter(|_| batches == batch_count / 2)
+        {
+            let (write, read_one, read_two) = tokio::join!(
+                write,
+                timed_sql_read(&client, url, query, &args.database, hints),
+                timed_sql_read(&client, url, query, &args.database, hints),
+            );
+            let (write_started, write_finished, response) = write?;
+            let reads = [read_one?, read_two?];
+            let latest_start = reads
+                .iter()
+                .fold(write_started, |latest, read| latest.max(read.0));
+            let earliest_end = reads
+                .iter()
+                .fold(write_finished, |earliest, read| earliest.min(read.1));
+            if earliest_end <= latest_start {
+                return Err("concurrent reads did not overlap the remote-write request".into());
+            }
+            let overlap_ms = earliest_end.duration_since(latest_start).as_secs_f64() * 1000.0;
+            for (read_started, read_finished, read_response) in reads {
+                concurrent_reads.push(json!({
+                    "latency_ms": read_finished
+                        .duration_since(read_started)
+                        .as_secs_f64()
+                        * 1000.0,
+                    "overlap_ms": overlap_ms,
+                    "response": read_response,
+                }));
+            }
+            response
+        } else {
+            write.await?.2
+        };
         let status = response.status();
         http_statuses.push(status.as_u16());
         if !status.is_success() {
@@ -109,11 +172,45 @@ pub(super) async fn run_prom_remote_write(
         }
         batches += 1;
     }
-    println!(
-        "{}",
-        json!({"status":"ok","endpoint":args.endpoint,"database":args.database,"metric":args.metric,"physical_table":args.physical_table,"series_count":args.series_count,"samples_per_series":args.samples_per_series,"rows":rows,"samples_written":rows,"batches":batches,"elapsed_seconds":started.elapsed().as_secs_f64(),"http_statuses":http_statuses,"value":{"pattern":args.value_pattern.to_string(),"base":args.value_base,"step":args.value_step,"cardinality":args.value_cardinality,"seed":args.value_seed,"run_length":args.value_run_length,"stall_every":args.value_stall_every,"stall_length":args.value_stall_length,"mixed_every":args.value_mixed_every,"sample_offset":args.value_sample_offset,"total_samples_per_series":args.value_total_samples_per_series.unwrap_or(args.samples_per_series)}})
-    );
+    let mut summary = json!({"status":"ok","endpoint":args.endpoint,"database":args.database,"metric":args.metric,"physical_table":args.physical_table,"series_count":args.series_count,"samples_per_series":args.samples_per_series,"rows":rows,"samples_written":rows,"batches":batches,"elapsed_seconds":started.elapsed().as_secs_f64(),"http_statuses":http_statuses,"value":{"pattern":args.value_pattern.to_string(),"base":args.value_base,"step":args.value_step,"cardinality":args.value_cardinality,"seed":args.value_seed,"run_length":args.value_run_length,"stall_every":args.value_stall_every,"stall_length":args.value_stall_length,"mixed_every":args.value_mixed_every,"sample_offset":args.value_sample_offset,"total_samples_per_series":args.value_total_samples_per_series.unwrap_or(args.samples_per_series)}});
+    if concurrent_read.is_some() {
+        summary["concurrent_reads"] = Value::Array(concurrent_reads);
+    }
+    println!("{}", summary);
     Ok(())
+}
+
+async fn timed_sql_read(
+    client: &reqwest::Client,
+    url: &str,
+    sql: &str,
+    database: &str,
+    hints: &str,
+) -> Result<(Instant, Instant, Value), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let response = sql_read_request(client, url, sql, database, hints)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(format!("concurrent read failed with status {status}: {body}").into());
+    }
+    let response = serde_json::from_str(&body)?;
+    Ok((started, Instant::now(), response))
+}
+
+fn sql_read_request(
+    client: &reqwest::Client,
+    url: &str,
+    sql: &str,
+    database: &str,
+    hints: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .form(&[("sql", sql), ("db", database), ("format", "json")])
+        .header("x-greptime-hints", hints)
 }
 
 fn make_prom_series(
@@ -263,6 +360,9 @@ mod tests {
             value_mixed_every: 5,
             value_sample_offset: 0,
             value_total_samples_per_series: None,
+            concurrent_read_query: None,
+            concurrent_read_url: None,
+            concurrent_read_hints: None,
         }
     }
 
@@ -468,5 +568,26 @@ mod tests {
 
         assert_eq!(deterministic_prom_value(&args, 0, 15), 8.5);
         assert_eq!(deterministic_prom_value(&args, 1, 0), 9.0);
+    }
+
+    #[test]
+    fn concurrent_read_request_carries_hints_without_write_headers() {
+        let request = sql_read_request(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:4000/v1/sql",
+            "TQL ANALYZE VERBOSE FORMAT JSON (0, 10, '5s') m",
+            "public",
+            "query.experimental_native_promql=true",
+        )
+        .build()
+        .unwrap();
+        let headers = request.headers();
+        assert!(headers.get(reqwest::header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            Some("query.experimental_native_promql=true"),
+            headers
+                .get("x-greptime-hints")
+                .and_then(|value| value.to_str().ok())
+        );
     }
 }

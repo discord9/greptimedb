@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroU64;
+
 use object_store::config::ObjectStoreConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -134,6 +136,10 @@ pub(super) struct RemoteWrite {
     pub(super) base_setup_sql: Vec<String>,
     #[serde(default)]
     pub(super) candidate_setup_sql: Vec<String>,
+    #[serde(default)]
+    pub(super) concurrent_read_query: Option<String>,
+    #[serde(default)]
+    pub(super) compact_window_seconds: Option<NonZeroU64>,
     pub(super) prom_store: PromStore,
     pub(super) value: RemoteValue,
     pub(super) storage: Option<StorageConfig>,

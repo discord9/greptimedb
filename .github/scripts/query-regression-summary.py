@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +169,92 @@ def remote_write_table(prepare_remote: dict[str, Any]) -> str:
                 latency=fmt_ms(metrics["flush_latency_ms"]),
             )
         )
+    return "\n".join(rows)
+
+
+def concurrent_reads_table(prepare_remote: dict[str, Any]) -> str | None:
+    rows = [
+        "| Target | Requests | Median latency ms | Min overlap ms | Min rows |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    found = False
+    for name in ("base", "candidate"):
+        target = prepare_remote.get(name)
+        remote_write = target.get("remote_write") if isinstance(target, dict) else None
+        chunks = remote_write.get("chunks") if isinstance(remote_write, dict) else []
+        reads = [
+            read
+            for chunk in (chunks if isinstance(chunks, list) else [])
+            if isinstance(chunk, dict)
+            for read in (chunk.get("concurrent_reads") or [])
+            if isinstance(read, dict)
+        ]
+        found = found or bool(reads)
+        latencies = [nonneg_number(read.get("latency_ms")) for read in reads]
+        overlaps = [nonneg_number(read.get("overlap_ms")) for read in reads]
+        total_rows = [nonneg_int(read.get("total_rows")) for read in reads]
+        median = statistics.median(latencies) if reads and all(v is not None for v in latencies) else None
+        min_overlap = min(overlaps) if reads and all(v is not None for v in overlaps) else None
+        min_rows = min(total_rows) if reads and all(v is not None for v in total_rows) else None
+        requests = len(reads) if reads else "N/A"
+        rows.append(f"| {name} | {requests} | {fmt_ms(median)} | {fmt_ms(min_overlap)} | {esc(min_rows)} |")
+    return "\n".join(rows) if found else None
+
+
+def compaction_table(prepare_remote: dict[str, Any]) -> str | None:
+    targets = [(name, prepare_remote.get(name)) for name in ("base", "candidate")]
+    if not any(isinstance(t, dict) and isinstance(t.get("compaction"), dict) for _, t in targets):
+        return None
+    rows = [
+        "| Target | Files before | Files after | Bytes before | Bytes after | Sample rows before | Sample rows after | Latency ms |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name, target in targets:
+        compaction = target.get("compaction") if isinstance(target, dict) else None
+        compaction = compaction if isinstance(compaction, dict) else {}
+        before = compaction.get("before")
+        after = compaction.get("after")
+        before = before if isinstance(before, dict) else {}
+        after = after if isinstance(after, dict) else {}
+        rows.append(
+            f"| {name} | {esc(before.get('files'))} | {esc(after.get('files'))} | "
+            f"{esc(before.get('bytes'))} | {esc(after.get('bytes'))} | "
+            f"{esc(before.get('sample_rows'))} | {esc(after.get('sample_rows'))} | "
+            f"{fmt_ms(compaction.get('latency_ms'))} |"
+        )
+    return "\n".join(rows)
+
+
+def restart_first_query_table(report: dict[str, Any]) -> str | None:
+    scenario = report.get("scenario")
+    remote_write = scenario.get("remote_write") if isinstance(scenario, dict) else None
+    if not isinstance(remote_write, dict) or remote_write.get("restart_datanode_before_measure") is not True:
+        return None
+    query = next((q for q in report.get("queries") or [] if isinstance(q, dict)), None)
+    sql = query.get("query") if isinstance(query, dict) else None
+    name = query.get("name") if isinstance(query, dict) else None
+    label = f"First query ms ({esc(name)})" if name else "First query ms"
+    targets = {t.get("name"): t for t in report.get("targets") or [] if isinstance(t, dict)}
+    rows = [
+        f"| Target | {label} | Measurement median ms |",
+        "| --- | ---: | ---: |",
+    ]
+    for target_name in ("base", "candidate"):
+        target = targets.get(target_name)
+        sample = None
+        median = None
+        if isinstance(target, dict):
+            validation = target.get("validation")
+            if isinstance(sql, str) and isinstance(validation, list):
+                sample = next(
+                    (s for s in validation if isinstance(s, dict) and s.get("sql") == sql),
+                    None,
+                )
+            measurement = measurement_map(target).get(name) if name else None
+            if isinstance(measurement, dict):
+                median = nonneg_number(measurement.get("latency_ms_median"))
+        first = nonneg_number(sample.get("latency_ms")) if isinstance(sample, dict) and sample.get("ok") is True else None
+        rows.append(f"| {target_name} | {fmt_ms(first)} | {fmt_ms(median)} |")
     return "\n".join(rows)
 
 
@@ -349,6 +436,16 @@ def build_markdown(
     prepare_remote = load_prepare_remote(report_path)
     if prepare_remote is not None and ("base" in prepare_remote or "candidate" in prepare_remote):
         lines.extend(["", "### Remote write ingestion", "", remote_write_table(prepare_remote)])
+
+    compaction = compaction_table(prepare_remote) if prepare_remote is not None else None
+    if compaction:
+        lines.extend(["", "### Compaction", "", compaction])
+    concurrent_reads = concurrent_reads_table(prepare_remote) if prepare_remote is not None else None
+    if concurrent_reads:
+        lines.extend(["", "### Concurrent reads", "", concurrent_reads])
+    restart_first_query = restart_first_query_table(report)
+    if restart_first_query:
+        lines.extend(["", "### First query after datanode restart", "", restart_first_query])
 
     not_enforced = [t for t in report.get("thresholds") or [] if t.get("status") == "not_enforced"]
     if not_enforced:

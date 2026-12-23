@@ -73,6 +73,11 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         .ok_or("fixture plan has no scenario")?;
     let scenario: Scenario = serde_json::from_value(scenario_value.clone())?;
     let (tables, configured_queries, wait_for_region_stats) = normalize_scenario(scenario)?;
+    let restart_datanode_before_measure = scenario_value
+        .get("remote_write")
+        .and_then(|remote_write| remote_write.get("restart_datanode_before_measure"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // A query the runner cannot measure as configured is a case defect, not a target
     // defect: reject it before either target is contacted.
     validate_queries(&case_path, &configured_queries)?;
@@ -91,6 +96,7 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         &client,
         false,
         wait_for_region_stats,
+        restart_datanode_before_measure,
     )
     .await;
     let candidate = run_target(
@@ -102,6 +108,7 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         &client,
         true,
         wait_for_region_stats,
+        restart_datanode_before_measure,
     )
     .await;
     let thresholds = enforce_thresholds(&configured_queries, &base, &candidate)?;
@@ -365,6 +372,7 @@ async fn run_target(
     client: &Client,
     candidate: bool,
     wait_for_region_stats: bool,
+    restart_datanode_before_measure: bool,
 ) -> QueryResult {
     let mut queries = configured_queries.to_vec();
     if queries.is_empty() {
@@ -417,7 +425,14 @@ async fn run_target(
         }
         validation.push(sample);
     }
-    let first = post_query(client, port, &queries[0], db, candidate).await;
+    let mut first = post_query(client, port, &queries[0], db, candidate).await;
+    validate_restart_first_query(
+        case_path,
+        target,
+        &queries[0],
+        &mut first,
+        restart_datanode_before_measure,
+    );
     if !first["ok"].as_bool().unwrap_or(false) {
         validation_errors.push(json!({
             "sql": queries[0].query,
@@ -682,6 +697,41 @@ fn native_route_verdict(body: &Value) -> std::result::Result<(), String> {
             native_operator_list()
         ))
     }
+}
+
+pub(super) fn native_nonempty_rows(body: &Value) -> std::result::Result<u64, String> {
+    native_route_verdict(body)?;
+    extract_rows(body)
+        .iter()
+        .filter_map(|row| row_value(row, 2, "plan")?.as_str())
+        .find_map(|cell| cell.strip_prefix("Total rows:")?.trim().parse::<u64>().ok())
+        .filter(|rows| *rows > 0)
+        .ok_or_else(|| "its response reports no positive `Total rows: N`".to_string())
+}
+
+fn validate_restart_first_query(
+    case_path: &Path,
+    target: &str,
+    query: &Query,
+    first: &mut Value,
+    restart_datanode_before_measure: bool,
+) {
+    if !restart_datanode_before_measure
+        || !query.require_native
+        || !first["ok"].as_bool().unwrap_or(false)
+    {
+        return;
+    }
+    let Err(reason) = native_nonempty_rows(&first["response"]) else {
+        return;
+    };
+    first["ok"] = Value::Bool(false);
+    first["error"] = Value::String(format!(
+        "case {}: query `{}` on the {target} target must answer the first query after the \
+         datanode restart on the native PromQL route with positive rows, but {reason}",
+        case_path.display(),
+        query_label(query),
+    ));
 }
 
 /// Records one query's native-route outcome on one target.
@@ -1369,6 +1419,51 @@ mod tests {
         assert!(!plans_native(
             &json!({"output": [{"rows": [["FusedSeries"]]}]})
         ));
+    }
+
+    #[test]
+    fn restart_first_query_requires_native_non_empty_response() {
+        let case_path = Path::new("tests/perf/query_cases/prom_native/case.toml");
+        let query = native_query(
+            Some("sql"),
+            "TQL ANALYZE VERBOSE FORMAT JSON (0, 10, '5s') some_metric",
+        );
+        let fused = plan_node("FusedSeriesExec", "metric=m", vec![]).to_string();
+        let legacy = plan_node("MergeScanExec", "peers=[]", vec![]).to_string();
+        assert_eq!(
+            8,
+            native_nonempty_rows(&analyze_body(&[&fused, "Total rows: 8"])).unwrap()
+        );
+        assert!(native_nonempty_rows(&analyze_body(&[&fused, "Total rows: 0"])).is_err());
+
+        let mut valid = json!({"ok": true, "response": analyze_body(&[&fused, "Total rows: 8"])});
+        validate_restart_first_query(case_path, "candidate", &query, &mut valid, true);
+        assert_eq!(Some(true), valid["ok"].as_bool());
+
+        let mut legacy_first =
+            json!({"ok": true, "response": analyze_body(&[&legacy, "Total rows: 8"])});
+        validate_restart_first_query(case_path, "candidate", &query, &mut legacy_first, false);
+        assert_eq!(Some(true), legacy_first["ok"].as_bool());
+        validate_restart_first_query(case_path, "candidate", &query, &mut legacy_first, true);
+        assert_eq!(Some(false), legacy_first["ok"].as_bool());
+        assert!(
+            legacy_first["error"]
+                .as_str()
+                .unwrap()
+                .contains("legacy path")
+        );
+
+        let mut empty = json!({"ok": true, "response": analyze_body(&[&fused, "Total rows: 0"])});
+        validate_restart_first_query(case_path, "candidate", &query, &mut empty, true);
+        assert_eq!(Some(false), empty["ok"].as_bool());
+        assert!(empty["error"].as_str().unwrap().contains("Total rows"));
+
+        let mut plain = query;
+        plain.require_native = false;
+        let mut untouched =
+            json!({"ok": true, "response": analyze_body(&[&legacy, "Total rows: 8"])});
+        validate_restart_first_query(case_path, "candidate", &plain, &mut untouched, true);
+        assert_eq!(Some(true), untouched["ok"].as_bool());
     }
 
     #[test]

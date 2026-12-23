@@ -457,6 +457,7 @@ def run_remote_case(
     candidate_bin: Path,
     fixture_generator: Path,
     runner: Path,
+    restart_datanode_before_measure: bool = False,
 ) -> int:
     ports = allocate_ports(16)
     targets = [
@@ -512,6 +513,10 @@ def run_remote_case(
         prepare_status = subprocess.run(prepare, check=False).returncode
         if prepare_status != 0:
             return prepare_status
+
+        if restart_datanode_before_measure:
+            for target in targets:
+                restart_component(target, "datanode", procs)
 
         measure = [
             str(runner), "measure", "--case", str(case_path),
@@ -627,6 +632,7 @@ def run_case(args: argparse.Namespace, case_path: Path, work_dir: Path) -> int:
                 runner,
             )
         if kind == "prom_remote_write_then_query":
+            remote_write = scenario.get("remote_write")
             return run_remote_case(
                 args,
                 case_path,
@@ -635,6 +641,10 @@ def run_case(args: argparse.Namespace, case_path: Path, work_dir: Path) -> int:
                 candidate_bin,
                 fixture_generator,
                 runner,
+                restart_datanode_before_measure=(
+                    isinstance(remote_write, dict)
+                    and remote_write.get("restart_datanode_before_measure") is True
+                ),
             )
         if kind == "otlp_trace_load":
             return run_otlp_case(

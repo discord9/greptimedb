@@ -1,7 +1,8 @@
 # Remote write supplies all request counters. The final two queries also use SQL fixtures:
 # error counters for two matching instances (one late sample and one new series after flush),
-# and three cumulative latency buckets. Setup flushes and requests compaction before ingestion;
-# these statements are not part of the remote-write timing.
+# and three cumulative latency buckets. Setup only issues the flushes for those fixtures;
+# these statements are not part of the remote-write timing. After the write, the runner compacts
+# the physical table in a 86400s strict window and checks the SST manifest before and after.
 [case]
 name = "narthex_read_write_heavy"
 description = "Narthex remote-write counters: 8192 series at 15s cadence, followed by native PromQL reads"
@@ -23,9 +24,14 @@ step_millis = 15000
 chunk_series_count = 512
 timeout_seconds = 600
 visibility_timeout_seconds = 300
+compact_window_seconds = 86400
+# Two native TQL reads join the middle write POST from the second chunk on; each
+# chunk's elapsed time (and mixed write throughput) includes waiting for them.
+concurrent_read_query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200,1704068985,'60s') http_requests_total"
+restart_datanode_before_measure = true
 
 base_setup_sql = [
-  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex', 'compaction.twcs.trigger_file_num'='100')",
   "CREATE TABLE http_requests_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
   "CREATE TABLE http_errors_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
   "CREATE TABLE http_request_duration_seconds_bucket (greptime_timestamp TIMESTAMP(3) TIME INDEX, le STRING, greptime_value DOUBLE, PRIMARY KEY (le)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
@@ -34,10 +40,9 @@ base_setup_sql = [
   "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067230000, 'host0001', 'instance000001', 1), (1704067200000, 'host0002', 'instance000002', 0), (1704067230000, 'host0002', 'instance000002', 1), (1704067260000, 'host0002', 'instance000002', 2)",
   "INSERT INTO http_request_duration_seconds_bucket (greptime_timestamp, le, greptime_value) VALUES (1704067200000, '0.1', 0), (1704067200000, '0.5', 0), (1704067200000, '+Inf', 0), (1704067230000, '0.1', 6), (1704067230000, '0.5', 19), (1704067230000, '+Inf', 20), (1704067260000, '0.1', 12), (1704067260000, '0.5', 38), (1704067260000, '+Inf', 40)",
   "ADMIN FLUSH_TABLE('rw_physical')",
-  "ADMIN COMPACT_TABLE('rw_physical')",
 ]
 candidate_setup_sql = [
-  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex', 'compaction.twcs.trigger_file_num'='100')",
   "CREATE TABLE http_requests_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
   "CREATE TABLE http_errors_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
   "CREATE TABLE http_request_duration_seconds_bucket (greptime_timestamp TIMESTAMP(3) TIME INDEX, le STRING, greptime_value DOUBLE, PRIMARY KEY (le)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
@@ -46,7 +51,6 @@ candidate_setup_sql = [
   "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067230000, 'host0001', 'instance000001', 1), (1704067200000, 'host0002', 'instance000002', 0), (1704067230000, 'host0002', 'instance000002', 1), (1704067260000, 'host0002', 'instance000002', 2)",
   "INSERT INTO http_request_duration_seconds_bucket (greptime_timestamp, le, greptime_value) VALUES (1704067200000, '0.1', 0), (1704067200000, '0.5', 0), (1704067200000, '+Inf', 0), (1704067230000, '0.1', 6), (1704067230000, '0.5', 19), (1704067230000, '+Inf', 20), (1704067260000, '0.1', 12), (1704067260000, '0.5', 38), (1704067260000, '+Inf', 40)",
   "ADMIN FLUSH_TABLE('rw_physical')",
-  "ADMIN COMPACT_TABLE('rw_physical')",
 ]
 
 [scenario.remote_write.value]

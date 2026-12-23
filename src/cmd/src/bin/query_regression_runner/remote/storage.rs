@@ -19,11 +19,14 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::query_regression_runner::Result;
-use crate::query_regression_runner::model::{ExpectedSstFormat, StorageConfig};
-use crate::query_regression_runner::sql::{value_f64, value_u64};
+use crate::query_regression_runner::model::{ExpectedSstFormat, RemoteWrite, StorageConfig};
+use crate::query_regression_runner::sql::{
+    http_post_sql, row_u64, sql_string, value_f64, value_u64,
+};
 
 #[derive(Default)]
 struct SstBytes {
@@ -307,10 +310,238 @@ pub(super) fn enforce_storage_thresholds(
     results
 }
 
+pub(super) async fn compact_after_write(
+    client: &Client,
+    port: u16,
+    remote: &RemoteWrite,
+    window: u64,
+) -> Result<Value> {
+    let snapshot = format!(
+        "SELECT count(*) AS files, sum(file_size) AS bytes, sum(num_rows) AS sample_rows, max(num_rows) AS largest_file_rows \
+         FROM information_schema.ssts_manifest \
+         WHERE table_id=(SELECT table_id FROM information_schema.tables WHERE table_schema={} AND table_name={}) \
+         AND region_group=0 AND visible=true",
+        sql_string(&remote.database),
+        sql_string(&remote.physical_table),
+    );
+    let before = http_post_sql(client, port, &snapshot, &remote.database).await;
+    if !before["ok"].as_bool().unwrap_or(false) {
+        return Err(format!("SST manifest snapshot before compaction failed: {before}").into());
+    }
+    let admin = http_post_sql(
+        client,
+        port,
+        &format!(
+            "ADMIN COMPACT_TABLE({},'strict_window','window={window}')",
+            sql_string(&remote.physical_table)
+        ),
+        &remote.database,
+    )
+    .await;
+    if !admin["ok"].as_bool().unwrap_or(false) {
+        return Err(format!(
+            "ADMIN COMPACT_TABLE {} failed: {admin}",
+            remote.physical_table
+        )
+        .into());
+    }
+    let latency_ms = admin["latency_ms"].as_f64().ok_or_else(|| {
+        format!(
+            "ADMIN COMPACT_TABLE {} result has no latency_ms: {admin}",
+            remote.physical_table
+        )
+    })?;
+    let after = http_post_sql(client, port, &snapshot, &remote.database).await;
+    if !after["ok"].as_bool().unwrap_or(false) {
+        return Err(format!("SST manifest snapshot after compaction failed: {after}").into());
+    }
+    let main_samples = remote
+        .series_count
+        .saturating_mul(remote.samples_per_series);
+    compaction_report(&before, &after, main_samples, latency_ms)
+}
+
+fn compaction_report(
+    before: &Value,
+    after: &Value,
+    main_samples: u64,
+    latency_ms: f64,
+) -> Result<Value> {
+    let (before_files, before_bytes, before_rows, before_largest) = manifest_counts(before)?;
+    let (after_files, after_bytes, after_rows, after_largest) = manifest_counts(after)?;
+    if before_files == 0 || before_bytes == 0 || after_files == 0 || after_bytes == 0 {
+        return Err(format!(
+            "compaction snapshots must hold files and bytes, got before files={before_files} bytes={before_bytes} and after files={after_files} bytes={after_bytes}: before={before} after={after}"
+        )
+        .into());
+    }
+    if before_rows < main_samples {
+        return Err(format!(
+            "SST manifest holds {before_rows} rows, fewer than the {main_samples} main samples: {before}"
+        )
+        .into());
+    }
+    if before_rows != after_rows {
+        return Err(format!(
+            "compaction changed the SST row count from {before_rows} to {after_rows}: before={before} after={after}"
+        )
+        .into());
+    }
+    if after_files >= before_files {
+        return Err(format!(
+            "compaction left {after_files} files, not fewer than the {before_files} before: after={after}"
+        )
+        .into());
+    }
+    if after_largest <= before_largest {
+        return Err(format!(
+            "compaction produced no file larger than the {before_largest} rows before: after largest_file_rows={after_largest}: before={before} after={after}"
+        )
+        .into());
+    }
+    let seed_rows = after_rows.saturating_sub(main_samples);
+    if after_largest <= seed_rows {
+        return Err(format!(
+            "compaction largest file holds {after_largest} rows, not more than the {seed_rows} seeded rows: before={before} after={after}"
+        )
+        .into());
+    }
+    Ok(json!({
+        "before": {
+            "files": before_files,
+            "bytes": before_bytes,
+            "sample_rows": before_rows,
+            "largest_file_rows": before_largest,
+        },
+        "after": {
+            "files": after_files,
+            "bytes": after_bytes,
+            "sample_rows": after_rows,
+            "largest_file_rows": after_largest,
+        },
+        "latency_ms": latency_ms,
+    }))
+}
+
+fn manifest_counts(sample: &Value) -> Result<(u64, u64, u64, u64)> {
+    let row = &sample["response"]["data"][0];
+    let field = |index: usize, name: &str| -> Result<u64> {
+        row_u64(row, index, name).map_err(|err| format!("{err}: {sample}").into())
+    };
+    Ok((
+        field(0, "files")?,
+        field(1, "bytes")?,
+        field(2, "sample_rows")?,
+        field(3, "largest_file_rows")?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::is_storage_threshold_entry;
     use super::*;
+
+    fn manifest_snapshot(
+        files: u64,
+        bytes: u64,
+        sample_rows: u64,
+        largest_file_rows: u64,
+    ) -> Value {
+        json!({
+            "ok": true,
+            "response": {"data": [{
+                "files": files,
+                "bytes": bytes,
+                "sample_rows": sample_rows,
+                "largest_file_rows": largest_file_rows,
+            }]},
+        })
+    }
+
+    #[test]
+    fn compaction_report_returns_both_snapshots_and_admin_latency() {
+        let report = compaction_report(
+            &manifest_snapshot(8, 800, 100, 60),
+            &manifest_snapshot(3, 300, 100, 80),
+            100,
+            12.5,
+        )
+        .unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "before": {
+                    "files": 8,
+                    "bytes": 800,
+                    "sample_rows": 100,
+                    "largest_file_rows": 60,
+                },
+                "after": {
+                    "files": 3,
+                    "bytes": 300,
+                    "sample_rows": 100,
+                    "largest_file_rows": 80,
+                },
+                "latency_ms": 12.5,
+            })
+        );
+    }
+
+    #[test]
+    fn compaction_report_rejects_snapshots_that_do_not_shrink_files() {
+        let before = manifest_snapshot(4, 400, 100, 60);
+        let error =
+            compaction_report(&before, &manifest_snapshot(4, 380, 100, 90), 100, 1.0).unwrap_err();
+        assert!(
+            error.to_string().contains("not fewer than the 4 before"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn compaction_report_rejects_lost_rows_and_empty_snapshots() {
+        let before = manifest_snapshot(4, 400, 100, 60);
+        let error =
+            compaction_report(&before, &manifest_snapshot(3, 300, 99, 90), 100, 1.0).unwrap_err();
+        assert!(error.to_string().contains("from 100 to 99"), "{error}");
+        let error =
+            compaction_report(&before, &manifest_snapshot(3, 0, 100, 90), 100, 1.0).unwrap_err();
+        assert!(
+            error.to_string().contains("before files=4 bytes=400"),
+            "{error}"
+        );
+        let short = manifest_snapshot(6, 600, 99, 60);
+        let error =
+            compaction_report(&short, &manifest_snapshot(3, 300, 99, 90), 100, 1.0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fewer than the 100 main samples"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn compaction_report_rejects_seed_only_merges_and_seed_sized_largest_files() {
+        let before = manifest_snapshot(8, 800, 103, 50);
+        let error =
+            compaction_report(&before, &manifest_snapshot(7, 780, 103, 50), 100, 1.0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no file larger than the 50 rows before"),
+            "{error}"
+        );
+        let before = manifest_snapshot(8, 800, 110, 8);
+        let error =
+            compaction_report(&before, &manifest_snapshot(2, 700, 110, 10), 100, 1.0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not more than the 10 seeded rows"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn enforces_storage_thresholds_for_each_target_and_regression() {
