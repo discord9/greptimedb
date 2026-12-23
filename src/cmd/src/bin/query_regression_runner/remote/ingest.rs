@@ -668,6 +668,7 @@ mod tests {
             database: "public".to_string(),
             metric: "metric".to_string(),
             physical_table: "physical".to_string(),
+            expected_sst_format: None,
             series_count: 2,
             samples_per_series: 5,
             start_unix_millis: 100,

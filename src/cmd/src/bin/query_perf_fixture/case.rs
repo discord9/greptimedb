@@ -84,6 +84,13 @@ pub(super) struct OtlpTraceLoadThresholds {
     pub(super) max_failure_count: u64,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ExpectedSstFormat {
+    Flat,
+    Narthex,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct PromRemoteWritePlan {
     #[serde(default = "default_database")]
@@ -92,6 +99,8 @@ pub(super) struct PromRemoteWritePlan {
     pub(super) metric: String,
     #[serde(default = "default_physical_table")]
     pub(super) physical_table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_sst_format: Option<ExpectedSstFormat>,
     #[serde(default = "default_series_count")]
     pub(super) series_count: u64,
     #[serde(default = "default_samples_per_series")]
@@ -656,6 +665,40 @@ ttl = "1h"
             json!({"max_bytes": null, "tail": "0s", "ttl": "1h"}),
             plan_cache_json(&case)
         );
+    }
+
+    #[test]
+    fn expected_sst_format_is_opt_in_and_rejects_unknown_formats() {
+        let plan_remote_write =
+            |sst_format: Option<&str>| -> Result<serde_json::Value, toml::de::Error> {
+                let line = sst_format
+                    .map(|format| format!("expected_sst_format = \"{format}\"\n"))
+                    .unwrap_or_default();
+                let case: CaseFile = toml::from_str(&format!(
+                    r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+{line}"#
+                ))?;
+                Ok(serde_json::to_value(&case).unwrap()["scenario"]["remote_write"].clone())
+            };
+
+        assert!(
+            plan_remote_write(None)
+                .unwrap()
+                .get("expected_sst_format")
+                .is_none()
+        );
+        for text in ["flat", "narthex"] {
+            assert_eq!(
+                json!(text),
+                plan_remote_write(Some(text)).unwrap()["expected_sst_format"].clone()
+            );
+        }
+        assert!(plan_remote_write(Some("primary_key")).is_err());
     }
 }
 

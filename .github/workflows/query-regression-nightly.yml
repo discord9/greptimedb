@@ -28,7 +28,7 @@ on:
         type: string
         default: ""
       case:
-        description: Query perf case path(s), all, or heavy
+        description: Query perf case path(s), all, nightly, or heavy
         required: false
         type: string
         default: all
@@ -97,7 +97,8 @@ jobs:
     uses: ./.github/workflows/query-regression.yml
     secrets: inherit
     with:
-      case: ${{ github.event_name == 'workflow_dispatch' && inputs.case || 'all' }}
+      # Manual replays can target older drivers that only understand all/heavy.
+      case: ${{ github.event_name == 'workflow_dispatch' && inputs.case || 'nightly' }}
       base_ref: ${{ needs.resolve-refs.outputs.base_sha }}
       candidate_ref: ${{ needs.resolve-refs.outputs.candidate_sha }}
       cargo_profile: nightly

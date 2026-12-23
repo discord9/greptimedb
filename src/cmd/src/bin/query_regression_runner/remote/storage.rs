@@ -12,15 +12,139 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use crate::query_regression_runner::Result;
-use crate::query_regression_runner::model::StorageConfig;
+use crate::query_regression_runner::model::{ExpectedSstFormat, StorageConfig};
 use crate::query_regression_runner::sql::{value_f64, value_u64};
+
+#[derive(Default)]
+struct SstBytes {
+    samples: u64,
+    series: u64,
+    parquet: u64,
+    puffin: u64,
+}
+
+pub(super) fn inspect_sst_files(
+    data_home: &Path,
+    database: &str,
+    expected: ExpectedSstFormat,
+) -> Result<Value> {
+    let root = sst_files_root(data_home, database)?;
+    let bytes = count_sst_bytes(data_home, &root)?;
+    let matched = match expected {
+        ExpectedSstFormat::Narthex => bytes.samples > 0 && bytes.series > 0 && bytes.parquet == 0,
+        ExpectedSstFormat::Flat => bytes.parquet > 0 && bytes.samples == 0 && bytes.series == 0,
+    };
+    let total_bytes = bytes.samples + bytes.series + bytes.parquet + bytes.puffin;
+    let expected_format = serde_json::to_value(expected)?;
+    let reason = if matched {
+        None
+    } else {
+        Some(format!(
+            "expected {} SSTs under {}, found samples={} series={} parquet={} puffin={} bytes",
+            expected_format.as_str().unwrap_or_default(),
+            root.display(),
+            bytes.samples,
+            bytes.series,
+            bytes.parquet,
+            bytes.puffin,
+        ))
+    };
+    let mut report = json!({
+        "status": if matched { "ok" } else { "failed" },
+        "expected_format": expected_format,
+        "samples_bytes": bytes.samples,
+        "series_bytes": bytes.series,
+        "parquet_bytes": bytes.parquet,
+        "puffin_bytes": bytes.puffin,
+        "total_bytes": total_bytes,
+    });
+    if let Some(reason) = reason {
+        report["reason"] = json!(reason);
+    }
+    Ok(report)
+}
+
+fn sst_files_root(data_home: &Path, database: &str) -> Result<PathBuf> {
+    let mut components = Path::new(database).components();
+    let single_name = matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !database.contains('/')
+        && !database.contains('\\')
+        && !database.contains('\0');
+    if !single_name {
+        return Err(format!(
+            "database {database:?} must be a single path component under data_home"
+        )
+        .into());
+    }
+    Ok(data_home.join("data").join("greptime").join(database))
+}
+
+fn count_sst_bytes(data_home: &Path, root: &Path) -> Result<SstBytes> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SstBytes::default()),
+        Err(err) => return Err(format!("failed to stat {}: {err}", root.display()).into()),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!("SST directory {} must not be a symlink", root.display()).into());
+    }
+    if !metadata.is_dir() {
+        return Ok(SstBytes::default());
+    }
+    let canonical_home = data_home
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve data_home {}: {err}", data_home.display()))?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve SST directory {}: {err}", root.display()))?;
+    if !canonical_root.starts_with(&canonical_home) {
+        return Err(format!(
+            "SST directory {} escapes data_home {}",
+            canonical_root.display(),
+            canonical_home.display()
+        )
+        .into());
+    }
+    let mut totals = SstBytes::default();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if entry.file_name().as_os_str() != OsStr::new("metadata") {
+                    pending.push(entry.path());
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let size = entry.metadata()?.len();
+            match entry.path().extension().and_then(OsStr::to_str) {
+                Some("samples") => totals.samples += size,
+                Some("series") => totals.series += size,
+                Some("parquet") => totals.parquet += size,
+                Some("puffin") => totals.puffin += size,
+                _ => {}
+            }
+        }
+    }
+    Ok(totals)
+}
 
 pub(super) fn run_storage_inspection(
     generator: &Path,
@@ -237,5 +361,138 @@ mod tests {
         assert!(!is_storage_threshold_entry(&json!({
             "threshold": "max_candidate_latency_regression_pct"
         })));
+    }
+
+    fn write_file(path: PathBuf, size: usize) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![b'x'; size]).unwrap();
+    }
+
+    fn data_region(data_home: &Path) -> PathBuf {
+        data_home.join("data/greptime/public/1024/1024_0000000000/data")
+    }
+
+    #[test]
+    fn narthex_sst_files_require_samples_and_series_without_parquet() {
+        let temp = tempfile::tempdir().unwrap();
+        let region = data_region(temp.path());
+        write_file(region.join("1/part-0.samples"), 11);
+        write_file(region.join("2/part-0.samples"), 0);
+        write_file(region.join("index/1/part-0.series"), 7);
+        write_file(region.join("index/1.puffin"), 3);
+        write_file(
+            temp.path()
+                .join("data/greptime/public/1024/1024_0000000000/metadata/1.parquet"),
+            5,
+        );
+
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Narthex).unwrap();
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["expected_format"], "narthex");
+        assert_eq!(report["samples_bytes"], json!(11));
+        assert_eq!(report["series_bytes"], json!(7));
+        assert_eq!(report["parquet_bytes"], json!(0));
+        assert_eq!(report["puffin_bytes"], json!(3));
+        assert_eq!(report["total_bytes"], json!(21));
+
+        write_file(region.join("3.parquet"), 13);
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Narthex).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["parquet_bytes"], json!(13));
+        assert!(report["reason"].as_str().unwrap().contains("narthex"));
+    }
+
+    #[test]
+    fn narthex_sst_files_do_not_treat_empty_files_as_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let region = data_region(temp.path());
+        write_file(region.join("1/part-0.samples"), 0);
+        write_file(region.join("index/1/part-0.series"), 7);
+
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Narthex).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["samples_bytes"], json!(0));
+    }
+
+    #[test]
+    fn flat_sst_files_require_parquet_without_samples_or_series() {
+        let temp = tempfile::tempdir().unwrap();
+        let region = data_region(temp.path());
+        write_file(region.join("1.parquet"), 17);
+        write_file(region.join("index/1.puffin"), 2);
+
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Flat).unwrap();
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["expected_format"], "flat");
+        assert_eq!(report["parquet_bytes"], json!(17));
+        assert_eq!(report["samples_bytes"], json!(0));
+        assert_eq!(report["series_bytes"], json!(0));
+        assert_eq!(report["puffin_bytes"], json!(2));
+        assert_eq!(report["total_bytes"], json!(19));
+
+        write_file(region.join("1/part-0.samples"), 4);
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Flat).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["samples_bytes"], json!(4));
+
+        let series_only = tempfile::tempdir().unwrap();
+        let series_region = data_region(series_only.path());
+        write_file(series_region.join("1.parquet"), 17);
+        write_file(series_region.join("index/1/part-0.series"), 6);
+        let report =
+            inspect_sst_files(series_only.path(), "public", ExpectedSstFormat::Flat).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["samples_bytes"], json!(0));
+        assert_eq!(report["series_bytes"], json!(6));
+
+        let missing = tempfile::tempdir().unwrap();
+        let report = inspect_sst_files(missing.path(), "public", ExpectedSstFormat::Flat).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["total_bytes"], json!(0));
+    }
+
+    #[test]
+    fn sst_files_reject_database_names_that_leave_data_home() {
+        let temp = tempfile::tempdir().unwrap();
+        for database in [
+            "",
+            ".",
+            "..",
+            "../public",
+            "public/sub",
+            "/public",
+            "public\\sub",
+        ] {
+            assert!(
+                inspect_sst_files(temp.path(), database, ExpectedSstFormat::Flat).is_err(),
+                "database {database:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sst_files_skip_symlinks_and_reject_symlinked_database_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_file(outside.path().join("outside.parquet"), 9);
+        let region = data_region(temp.path());
+        fs::create_dir_all(region.join("1")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("outside.parquet"),
+            region.join("1/link.parquet"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), region.join("linked")).unwrap();
+
+        let report = inspect_sst_files(temp.path(), "public", ExpectedSstFormat::Flat).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["parquet_bytes"], json!(0));
+
+        let linked = tempfile::tempdir().unwrap();
+        fs::create_dir_all(linked.path().join("data/greptime")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), linked.path().join("data/greptime/public"))
+            .unwrap();
+        assert!(inspect_sst_files(linked.path(), "public", ExpectedSstFormat::Flat).is_err());
     }
 }

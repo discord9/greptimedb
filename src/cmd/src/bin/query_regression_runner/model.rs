@@ -105,11 +105,22 @@ const fn default_show_create_engine() -> bool {
     true
 }
 
+/// Mirrors `query_perf_fixture::case::ExpectedSstFormat`; the two binaries are
+/// separate crate roots, so the serde-compatible enum is repeated here.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ExpectedSstFormat {
+    Flat,
+    Narthex,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RemoteWrite {
     pub(super) database: String,
     pub(super) metric: String,
     pub(super) physical_table: String,
+    #[serde(default)]
+    pub(super) expected_sst_format: Option<ExpectedSstFormat>,
     pub(super) series_count: u64,
     pub(super) samples_per_series: u64,
     pub(super) start_unix_millis: i64,

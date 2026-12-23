@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use self::read_bench::run_read_bench;
-use self::storage::{enforce_storage_thresholds, run_storage_inspection};
+use self::storage::{enforce_storage_thresholds, inspect_sst_files, run_storage_inspection};
 use crate::query_regression_runner::model::DestinationConfig;
 use crate::query_regression_runner::plan::normalized_remote_write;
 use crate::query_regression_runner::{
@@ -86,15 +86,28 @@ pub(super) async fn run_finalize_remote(args: FinalizeRemoteArgs) -> Result<()> 
             let target = targets
                 .iter_mut()
                 .find(|target| target.get("name").and_then(Value::as_str) == Some(name))
-                .ok_or_else(|| format!("report has no {name} target"))?;
+                .ok_or_else(|| format!("report has no {name} target"))?
+                .as_object_mut()
+                .ok_or("report target must be an object")?;
+            if let Some(expected) = remote.expected_sst_format {
+                let sst_files = match inspect_sst_files(&data_home, &remote.database, expected) {
+                    Ok(sst_files) => sst_files,
+                    Err(err) => json!({
+                        "status": "failed",
+                        "expected_format": expected,
+                        "reason": err.to_string(),
+                    }),
+                };
+                if sst_files["status"] == "failed" {
+                    target.insert("status".to_string(), json!("failed"));
+                }
+                target.insert("sst_files".to_string(), sst_files);
+            }
             let Some(storage) = storage else {
-                target
-                    .as_object_mut()
-                    .ok_or("report target must be an object")?
-                    .insert(
-                        "read_bench".to_string(),
-                        json!({"status": "skipped", "reason": "storage inspection disabled"}),
-                    );
+                target.insert(
+                    "read_bench".to_string(),
+                    json!({"status": "skipped", "reason": "storage inspection disabled"}),
+                );
                 continue;
             };
             let inspection = run_storage_inspection(
@@ -113,9 +126,6 @@ pub(super) async fn run_finalize_remote(args: FinalizeRemoteArgs) -> Result<()> 
             )?;
             let inspection_failed = inspection["status"] == "failed";
             let bench_failed = read_bench["status"] == "failed";
-            let target = target
-                .as_object_mut()
-                .ok_or("report target must be an object")?;
             target.insert("storage_inspection".to_string(), inspection.clone());
             target.insert("read_bench".to_string(), read_bench);
             if inspection_failed || bench_failed {

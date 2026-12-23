@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,135 @@ def regression_pct(base: Any, candidate: Any) -> str:
     if b == 0:
         return "N/A"
     return f"{(c - b) / b * 100:+.1f}%"
+
+
+def nonneg_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or not float(value).is_integer():
+        return None
+    return int(value)
+
+
+def load_prepare_remote(report_path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads((report_path.parent / "prepare-remote.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def remote_target_metrics(target: Any) -> dict[str, Any]:
+    metrics: dict[str, Any] = {
+        "samples": None,
+        "samples_per_second": None,
+        "flush_count": None,
+        "flush_latency_ms": None,
+    }
+    if not isinstance(target, dict):
+        return metrics
+
+    flushes = target.get("flushes")
+    if isinstance(flushes, list):
+        metrics["flush_count"] = len(flushes)
+        latencies = [
+            nonneg_number(flush.get("latency_ms")) if isinstance(flush, dict) else None
+            for flush in flushes
+        ]
+        if all(latency is not None for latency in latencies):
+            metrics["flush_latency_ms"] = sum(latencies)
+
+    remote_write = target.get("remote_write")
+    if not isinstance(remote_write, dict):
+        return metrics
+    summary = remote_write.get("aggregate")
+    if not isinstance(summary, dict):
+        summary = remote_write.get("summary")
+    if not isinstance(summary, dict):
+        return metrics
+
+    samples = nonneg_int(summary.get("samples_written"))
+    if samples is None:
+        samples = nonneg_int(summary.get("rows"))
+    elapsed = nonneg_number(summary.get("elapsed_seconds"))
+
+    chunks = remote_write.get("chunks")
+    parse_failed = "summary_parse_error" in remote_write or (
+        isinstance(chunks, list)
+        and any(isinstance(chunk, dict) and "summary_parse_error" in chunk for chunk in chunks)
+    )
+    visibility = target.get("visibility")
+    expected_rows = (
+        nonneg_int(visibility.get("expected_rows")) if isinstance(visibility, dict) else None
+    )
+    rows_match = expected_rows is None or samples == expected_rows
+    if parse_failed or not rows_match:
+        samples = None
+    metrics["samples"] = samples
+    if samples is not None and samples > 0 and elapsed is not None and elapsed > 0:
+        metrics["samples_per_second"] = samples / elapsed
+    return metrics
+
+
+def remote_write_table(prepare_remote: dict[str, Any]) -> str:
+    base = remote_target_metrics(prepare_remote.get("base"))
+    candidate = remote_target_metrics(prepare_remote.get("candidate"))
+    rows = [
+        "| Target | Samples written | Samples/s | Throughput change | Flushes | Total flush latency ms |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name, metrics in (("base", base), ("candidate", candidate)):
+        change = "N/A"
+        if name == "candidate":
+            change = regression_pct(base["samples_per_second"], candidate["samples_per_second"])
+        rows.append(
+            "| {name} | {samples} | {rate} | {change} | {flushes} | {latency} |".format(
+                name=name,
+                samples=esc(metrics["samples"]),
+                rate=fmt_ms(metrics["samples_per_second"]),
+                change=change,
+                flushes=esc(metrics["flush_count"]),
+                latency=fmt_ms(metrics["flush_latency_ms"]),
+            )
+        )
+    return "\n".join(rows)
+
+
+def sst_files_table(targets: list[dict[str, Any]]) -> str:
+    fields = [
+        "expected_format",
+        "status",
+        "samples_bytes",
+        "series_bytes",
+        "parquet_bytes",
+        "puffin_bytes",
+        "total_bytes",
+    ]
+    rows = [
+        "| Target | " + " | ".join(fields) + " |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    by_name = {
+        target.get("name"): target for target in targets if isinstance(target, dict)
+    }
+    for name in ("base", "candidate"):
+        target = by_name.get(name)
+        sst_files = target.get("sst_files") if isinstance(target, dict) else None
+        if not isinstance(sst_files, dict):
+            sst_files = {}
+        values = " | ".join(esc(sst_files.get(field)) for field in fields)
+        rows.append(f"| {name} | {values} |")
+    return "\n".join(rows)
 
 
 def threshold_status(thresholds: list[dict[str, Any]], query: str) -> str:
@@ -201,6 +331,24 @@ def build_markdown(
         )
     else:
         lines.extend(["", "### Query comparison", "", comparison_table(targets, report.get("thresholds") or [])])
+
+    if any(isinstance(target, dict) and "sst_files" in target for target in targets):
+        lines.extend(["", "### SST files", "", sst_files_table(targets)])
+        reasons = [
+            (target.get("name"), target["sst_files"].get("reason"))
+            for target in targets
+            if isinstance(target, dict)
+            and isinstance(target.get("sst_files"), dict)
+            and target["sst_files"].get("reason")
+        ]
+        if reasons:
+            lines.append("")
+            for name, reason in reasons:
+                lines.append(f"- `{esc(name)}`: {esc(reason)}")
+
+    prepare_remote = load_prepare_remote(report_path)
+    if prepare_remote is not None and ("base" in prepare_remote or "candidate" in prepare_remote):
+        lines.extend(["", "### Remote write ingestion", "", remote_write_table(prepare_remote)])
 
     not_enforced = [t for t in report.get("thresholds") or [] if t.get("status") == "not_enforced"]
     if not_enforced:

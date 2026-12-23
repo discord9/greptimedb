@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       case:
-        description: Query perf case path(s) in candidate checkout, all, or heavy
+        description: Query perf case path(s) in candidate checkout, all, nightly, or heavy
         required: false
         type: string
         default: all
@@ -76,7 +76,7 @@ on:
   workflow_dispatch:
     inputs:
       case:
-        description: Query perf case path(s) in candidate checkout, all, or heavy
+        description: Query perf case path(s) in candidate checkout, all, nightly, or heavy
         required: true
         default: all
       base_ref:
@@ -853,6 +853,7 @@ jobs:
           name: query-regression-report
           path: |
             query-regression-work/**/query-regression-report.json
+            query-regression-work/**/prepare-remote.json
             query-regression-work/**/base/report.json
             query-regression-work/**/candidate/report.json
             query-regression-work/**/logs/**

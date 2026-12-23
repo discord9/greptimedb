@@ -47,6 +47,14 @@ DEFAULT_CASES = [
     "tests/perf/query_cases/sql_in_list_filter/case.toml",
 ]
 
+# Nightly compares two builds that both carry the narthex read/write path, so
+# these cases stay out of `all` to keep PR and release runs unchanged.
+NIGHTLY_CASES = [
+    *DEFAULT_CASES,
+    "tests/perf/query_cases/narthex_read_write/case.toml",
+    "tests/perf/query_cases/flat_read_write/case.toml",
+]
+
 HEAVY_CASES = [
     "tests/perf/query_cases/prom_remote_write_7913/case.toml",
     # The rollup cache case compares a candidate-only frontend feature against
@@ -62,10 +70,12 @@ HEAVY_CASES = [
     # dominates, and the fixture is as large as the high-cardinality cases
     # above, so it stays on demand.
     "tests/perf/query_cases/many_short_series/case.toml",
+    "tests/perf/query_cases/narthex_read_write_heavy/case.toml",
 ]
 
 CASE_GROUPS = {
     "all": DEFAULT_CASES,
+    "nightly": NIGHTLY_CASES,
     "heavy": HEAVY_CASES,
 }
 
@@ -788,7 +798,11 @@ def prepare_targets(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cases", action="append", help="'all', 'heavy', or comma/space separated case paths")
+    parser.add_argument(
+        "--cases",
+        action="append",
+        help="'all', 'nightly', 'heavy', or comma/space separated case paths",
+    )
     parser.add_argument("--base-src", type=Path, default=Path("base-src"))
     parser.add_argument("--candidate-src", type=Path, default=Path("candidate-src"))
     parser.add_argument("--base-bin", type=Path, default=configured_path(os.environ.get("BASE_BIN")))

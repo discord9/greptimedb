@@ -1,0 +1,148 @@
+# Remote write supplies all request counters. The final two queries also use SQL fixtures:
+# error counters for two matching instances (one late sample and one new series after flush),
+# and three cumulative latency buckets. Setup flushes and requests compaction before ingestion;
+# these statements are not part of the remote-write timing.
+[case]
+name = "narthex_read_write_heavy"
+description = "Narthex remote-write counters: 8192 series at 15s cadence, followed by native PromQL reads"
+
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+database = "public"
+metric = "http_requests_total"
+physical_table = "rw_physical"
+expected_sst_format = "narthex"
+series_count = 8192
+samples_per_series = 720
+sample_chunk_size = 120
+flush_every_sample_chunks = 1
+start_unix_millis = 1704067200000
+step_millis = 15000
+chunk_series_count = 512
+timeout_seconds = 600
+visibility_timeout_seconds = 300
+
+base_setup_sql = [
+  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE http_requests_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "CREATE TABLE http_errors_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "CREATE TABLE http_request_duration_seconds_bucket (greptime_timestamp TIMESTAMP(3) TIME INDEX, le STRING, greptime_value DOUBLE, PRIMARY KEY (le)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067200000, 'host0001', 'instance000001', 0), (1704067260000, 'host0001', 'instance000001', 1)",
+  "ADMIN FLUSH_TABLE('rw_physical')",
+  "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067230000, 'host0001', 'instance000001', 1), (1704067200000, 'host0002', 'instance000002', 0), (1704067230000, 'host0002', 'instance000002', 1), (1704067260000, 'host0002', 'instance000002', 2)",
+  "INSERT INTO http_request_duration_seconds_bucket (greptime_timestamp, le, greptime_value) VALUES (1704067200000, '0.1', 0), (1704067200000, '0.5', 0), (1704067200000, '+Inf', 0), (1704067230000, '0.1', 6), (1704067230000, '0.5', 19), (1704067230000, '+Inf', 20), (1704067260000, '0.1', 12), (1704067260000, '0.5', 38), (1704067260000, '+Inf', 40)",
+  "ADMIN FLUSH_TABLE('rw_physical')",
+  "ADMIN COMPACT_TABLE('rw_physical')",
+]
+candidate_setup_sql = [
+  "CREATE TABLE rw_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE http_requests_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "CREATE TABLE http_errors_total (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "CREATE TABLE http_request_duration_seconds_bucket (greptime_timestamp TIMESTAMP(3) TIME INDEX, le STRING, greptime_value DOUBLE, PRIMARY KEY (le)) ENGINE=metric WITH ('on_physical_table'='rw_physical')",
+  "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067200000, 'host0001', 'instance000001', 0), (1704067260000, 'host0001', 'instance000001', 1)",
+  "ADMIN FLUSH_TABLE('rw_physical')",
+  "INSERT INTO http_errors_total (greptime_timestamp, host, instance, greptime_value) VALUES (1704067230000, 'host0001', 'instance000001', 1), (1704067200000, 'host0002', 'instance000002', 0), (1704067230000, 'host0002', 'instance000002', 1), (1704067260000, 'host0002', 'instance000002', 2)",
+  "INSERT INTO http_request_duration_seconds_bucket (greptime_timestamp, le, greptime_value) VALUES (1704067200000, '0.1', 0), (1704067200000, '0.5', 0), (1704067200000, '+Inf', 0), (1704067230000, '0.1', 6), (1704067230000, '0.5', 19), (1704067230000, '+Inf', 20), (1704067260000, '0.1', 12), (1704067260000, '0.5', 38), (1704067260000, '+Inf', 40)",
+  "ADMIN FLUSH_TABLE('rw_physical')",
+  "ADMIN COMPACT_TABLE('rw_physical')",
+]
+
+[scenario.remote_write.value]
+pattern = "unique"
+base = 1
+step = 1
+
+[scenario.remote_write.prom_store]
+pending_rows_flush_interval = "1s"
+# Flush on one POST (512 series x 120 samples) so the 1s timer does not dominate synchronous writes.
+max_batch_rows = 61440
+
+[[scenario.queries]]
+name = "instant_high_cardinality"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704077985, 1704077985, '15s') http_requests_total"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "selector_full_range"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704077940, '60s') http_requests_total"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "narrow_host_rate"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067500, 1704077940, '60s') rate(http_requests_total{host='host0001'}[5m])"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "sum_by_host_rate"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067500, 1704077940, '60s') sum by (host) (rate(http_requests_total[5m]))"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "topk_by_host"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067500, 1704077940, '60s') topk(10, sum by (host) (rate(http_requests_total[5m])))"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "peak_rate_subquery"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704069300, 1704077700, '300s') max_over_time(rate(http_requests_total[5m])[30m:5m])"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "error_ratio_seeded"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067230, 1704067260, '15s') rate(http_errors_total[1m]) / on(host, instance) rate(http_requests_total[1m])"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100
+
+[[scenario.queries]]
+name = "latency_p90_seeded"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067230, 1704067260, '15s') histogram_quantile(0.9, sum by (le) (rate(http_request_duration_seconds_bucket[1m])))"
+require_native = true
+warmup = 2
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 100

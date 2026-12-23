@@ -47,8 +47,9 @@ the direct-SST fixture path: it starts the base and candidate distributed cluste
 writes deterministic Prometheus remote-write v1 samples through
 `/v1/prometheus/write`, flushes the configured physical metric table, checks
 visibility, runs the configured SQL/TQL queries, stops and awaits the datanode,
-then optionally inspects the landed SST/Parquet footer, encoding, and size and
-runs the read-bench against the quiescent data directory.
+then optionally checks the expected on-disk SST format, inspects landed Parquet
+footers, encodings, and sizes, and runs the read-bench against the quiescent
+data directory.
 
 Remote-write cases configure one database, one logical metric, and one physical
 table under `[scenario.remote_write]`:
@@ -129,8 +130,8 @@ series and `mixed_every = 20`, giving exactly 95% integer-valued and 5%
 fractional Float64 samples. Its ranges and temporal shape are synthetic design
 parameters, not measured properties from the survey.
 
-This is a generic sample-value control for query/ingestion cases; it does not
-inspect or assert storage encoding, Parquet footers, or storage policy choices.
+This is a generic sample-value control for query/ingestion cases; it only
+controls generated values and makes no storage encoding or policy assertion.
 For chunked remote-write ingestion, the runner passes the sample offset and total
 sample count to the helper so non-linear value patterns use a stable global/per-series
 ordinal across chunks.
@@ -196,6 +197,33 @@ that the logical metric table reaches `series_count * samples_per_series` rows
 before trusting the query measurements. Use
 `--fixture-generator /path/to/query_perf_fixture` to provide the Rust helper to
 the outer driver.
+
+For remote-write cases, `prepare-remote` also writes `prepare-remote.json` in the
+case work directory with per-target setup, remote-write, flush, and visibility
+results; `query-regression-summary.py` reads it to build the remote-write
+ingestion table.
+`Samples/s` there is `samples_written / elapsed_seconds` from the helper summary:
+elapsed time includes client-side sample generation, compression, and HTTP sends
+but excludes setup SQL and the separate per-chunk `ADMIN FLUSH_TABLE` requests.
+Flush count and total flush latency (the sum of per-flush `latency_ms`) are
+separate `Flushes` and `Total flush latency ms` columns. Write-path numbers are
+observational for now; no throughput or flush-latency threshold is set.
+
+Remote-write cases can opt into
+`scenario.remote_write.expected_sst_format = "flat"` or `"narthex"`. After
+stopping both datanodes, `finalize-remote` scans each target's isolated
+single-physical-table database directory and sums the bytes of actual non-empty
+`.samples`, `.series`, `.parquet`, and `.puffin` files, excluding `metadata`
+directories; it records each target's extension byte totals and check status
+under `targets[].sst_files` in `query-regression-report.json`, and the Markdown
+summary renders them in an `### SST files` table. `"narthex"` requires `.samples`
+and `.series` bytes and no `.parquet`; `"flat"` requires `.parquet` bytes and no
+`.samples` or `.series`; a mismatch fails the target. These are actual on-disk
+bytes in that isolated database, not whole data-home disk usage or a manifest
+live-file-only count.
+This extension/byte check is distinct from `[scenario.remote_write.storage]`,
+which parses Parquet footers and can check columns, encodings, and sizes before
+read-bench.
 
 ### Frontend rollup cache configuration
 
@@ -267,10 +295,10 @@ case for issue #7913. It writes 8192 series × 20160 samples through remote-writ
 in 1440-sample daily time chunks, flushing after each chunk before running 1d/7d/14d
 TQL selectors. It is not included in the default `all` case set because ingestion
 cost dominates routine CI validation. Commenting `/query-regression heavy` runs
-the heavy set, which starts with this case; `/query-regression` runs the nine routine default cases, including
-`sst_float_bss`, `promql_instant_last_row_9034`, and
-`mito_prefilter_all_match`. Manual
-workflow dispatch accepts the `heavy` token to select this case.
+the heavy set, which starts with this case; `/query-regression` runs the ten
+routine default cases, including `sst_float_bss`,
+`promql_instant_last_row_9034`, and `mito_prefilter_all_match`. Manual workflow
+dispatch accepts the `heavy` token to select the heavy set.
 
 `tests/perf/query_cases/many_short_series/case.toml` is the wide-and-shallow
 companion to `promql_constant_tag_concat_ms_100k`: 100,000 series x 8 samples in
@@ -285,6 +313,79 @@ The routine default set also includes
 `tests/perf/query_cases/mito_prefilter_all_match/case.toml`. It covers the
 Mito prefilter all-match path, a mixed integer/float filter, and integer and
 float selective controls over a 262144-row direct SST fixture.
+
+### Nightly read/write cases
+
+The `nightly` case group is the ten routine `all` cases plus
+`tests/perf/query_cases/narthex_read_write/case.toml` and
+`tests/perf/query_cases/flat_read_write/case.toml`. The scheduled nightly
+comparison runs two builds that both carry the narthex read/write path, so the
+group stays out of `all` to keep PR and release runs unchanged; the `heavy`
+group remains on demand only.
+
+Both routine cases run the same `prom_remote_write_then_query` scenario and
+differ only in the physical SST format declared by their setup SQL:
+`'sst_format'='flat'` versus `'sst_format'='narthex'` on the physical metric
+table, with the same `on_physical_table` logical metric table. Each target in a
+case runs identical setup SQL, so one case compares base and candidate on one
+format; the nightly group runs both cases. All three read/write cases set
+`expected_sst_format` to match their physical format (`flat` for
+`flat_read_write`, `narthex` for both Narthex cases). Remote-write writes 512
+series × 240 samples at a 15s step as four 60-sample chunks, flushing after
+every chunk. All data comes from Prometheus remote-write. Ingestion and the
+per-chunk flushes finish in the prepare phase, and the 12 timed
+`TQL ANALYZE VERBOSE FORMAT JSON` queries then read that data, from instant
+selectors and 5m-window expressions through the full ~1h range; no reads are
+timed during ingestion, and no OS cache is dropped. Every query sets
+`require_native = true`, so both targets must answer on the native PromQL route;
+each runs two warmups and seven measured iterations, and fails on
+`max_candidate_latency_regression_pct = 100` (a 2× median slowdown ceiling). The
+cases do not configure `[scenario.remote_write.storage]` (Parquet footer
+inspection) or read-bench, and make no file-count or compaction assertion beyond
+that extension/byte check.
+
+`tests/perf/query_cases/narthex_read_write_heavy/case.toml` is the heavy,
+Narthex-only variant: 8192 series × 720 samples at a 15s step as six 120-sample
+chunks flushed per chunk, plus SQL-seeded `http_errors_total` and
+`http_request_duration_seconds_bucket` metrics used by two of its eight native
+queries. Its queries span instant through the full ~3h range. Its setup SQL
+inserts those fixtures, runs `ADMIN FLUSH_TABLE`, and issues an
+`ADMIN COMPACT_TABLE` request before ingestion; those setup statements are not
+part of the query timing. It uses the same two-warmup, seven-iteration,
+100% ceiling settings as the routine cases and is in the on-demand `heavy`
+group.
+
+All three cases set `max_batch_rows` under `[scenario.remote_write.prom_store]`
+to one POST's row count (7,680 for the routine cases and 61,440 for the heavy
+case) so a single POST triggers the batch flush instead of waiting for the 1s
+`pending_rows_flush_interval` timer. The routine cases also raise the shared
+TWCS compaction trigger by setting `'compaction.twcs.trigger_file_num'='100'` on
+the physical metric table to keep auto-compaction from perturbing query timing.
+
+`nightly` is a selector for the local driver and the scheduled nightly workflow,
+not a PR slash-command token: `/query-regression` accepts `all`, `heavy`, or
+case paths. Run these cases on a PR, locally, or through manual dispatch by
+passing their paths explicitly:
+
+```bash
+WORK_DIR="/absolute/path/to/fresh/nightly-read-write-run-1"
+uv run --no-project python .github/scripts/query-regression-run.py \
+  --candidate-src "$PWD" \
+  --summary-script "$PWD/.github/scripts/query-regression-summary.py" \
+  --cases tests/perf/query_cases/narthex_read_write/case.toml \
+  --cases tests/perf/query_cases/flat_read_write/case.toml \
+  --base-bin "$BASE_GREPTIME" --candidate-bin "$CANDIDATE_GREPTIME" \
+  --fixture-generator "$FIXTURE_GENERATOR" --runner "$RUNNER" \
+  --work-dir "$WORK_DIR" \
+  --github-output "$WORK_DIR/github-output.txt"
+```
+
+Use a new absolute `--work-dir` for each run; the driver rejects non-empty
+target directories under it. `--candidate-src "$PWD"` resolves the relative case
+paths from the checkout, and `--summary-script` replaces the default
+`candidate-src/.github/scripts/query-regression-summary.py`. The driver exits 0
+even when a case fails, so read the `status=` line written to the
+`--github-output` file for the real pass/fail result.
 
 ### Rollup cache case
 
@@ -568,9 +669,10 @@ replaces the fixture's exact region prefix in each target data home.
 For `prom_remote_write_then_query`, it renders one frontend configuration per
 target with `render-remote-config --target <target>`, starts both clusters, runs
 `prepare-remote` and `measure`, stops both datanodes, then runs
-`finalize-remote`. Finalization owns storage inspection and read-bench against
-the quiescent data homes. Both paths write `query-regression-report.json` in the
-case work directory and always clean up the remaining components.
+`finalize-remote`. Finalization owns the opt-in SST format check, storage
+inspection, and read-bench against the quiescent data homes. Both paths write
+`query-regression-report.json` in the case work directory and always clean up
+the remaining components.
 
 For local orchestration after building the three binaries, invoke the outer
 driver directly:
@@ -747,14 +849,15 @@ lifecycle proceeds to storage inspection or a component restart.
 
 The workflow runs when an allowlisted repository admin comments
 `/query-regression` on a non-draft PR. It does not rerun on pushes,
-ready-for-review, or reopen events. `/query-regression` runs the nine routine
+ready-for-review, or reopen events. `/query-regression` runs the ten routine
 default cases, including `sst_float_bss`, `promql_instant_last_row_9034`, and
 `mito_prefilter_all_match`; `/query-regression heavy` runs the heavy set: the
-high-cardinality remote-write #7913 case, the two constant-tag concat cases, and
-`many_short_series`. PR runs build base/candidate once and
+high-cardinality remote-write #7913 case, the rollup cache case, the two
+constant-tag concat cases, `many_short_series`, and
+`narthex_read_write_heavy`. PR runs build base/candidate once and
 use `--allow-large-fixture`. Manual `workflow_dispatch` runs can pass `all`,
-`heavy`, one case path, or a comma/whitespace-separated list of case paths, and
-can override refs.
+`nightly`, `heavy`, one case path, or a comma/whitespace-separated list of case
+paths, and can override refs.
 
 Comment admission is two workflows. `slash-command-dispatch.yml` uses
 [peter-evans/slash-command-dispatch](https://github.com/peter-evans/slash-command-dispatch)
@@ -775,10 +878,11 @@ change does not retarget an already queued run; comment `/query-regression`
 again after reviewing the new revision. To add another slash command, list it
 in the dispatcher and add a `repository_dispatch` handler.
 The main report artifact uploads only aggregate/per-target JSON reports,
-component logs, and `query-regression-summary.md` with seven-day retention;
-fixture data, SSTs, and cluster state are excluded. PR runs also upload a
-runner comment artifact with reports. The ubuntu-latest admission job posts a
-hidden HMAC-signed marker comment on the admitted PR (`QUERY_REGRESSION_ADMISSION_HMAC`)
+`prepare-remote.json`, component logs, and `query-regression-summary.md` with
+seven-day retention; fixture data, SSTs, and cluster state are excluded. PR
+runs also upload a runner comment artifact with reports. The ubuntu-latest
+admission job posts a hidden HMAC-signed marker comment on the admitted PR
+(`QUERY_REGRESSION_ADMISSION_HMAC`)
 and uploads `query-regression-admission` as a lookup hint. The sticky-comment
 workflow verifies that marker before posting; the ECS job cannot forge it
 because it has neither `issues` write nor the HMAC secret. The workflow writes
