@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -59,6 +60,14 @@ pub const FLOW_SCHEDULED_TIME_MILLIS: &str = "flow.scheduled_time_millis";
 /// Enable by default, set to false to explicitly disable.
 pub const QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN: &str =
     "query.enable_remote_dynamic_filter_pushdown";
+
+/// Per-query extension key capping concurrent independent Narthex prepared series readers.
+///
+/// The value is a positive decimal integer. An absent key keeps the existing unbounded input
+/// concurrency; a malformed value fails the query. The option applies only to a direct single-output
+/// evaluated CompleteDisjoint router over a single-input evaluated fused node whose leaf is a direct
+/// Narthex prepared per-series scan through cooperative wrappers.
+pub const NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY: &str = "narthex_series_input_concurrency";
 
 pub const FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY: &str = "memtable_only";
 pub const FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE: &str = "sequence_range";
@@ -482,6 +491,29 @@ fn parse_incremental_after_seqs(value: &str) -> Result<HashMap<u64, u64>> {
         .collect()
 }
 
+/// Parses the optional Narthex prepared series reader concurrency cap.
+pub(crate) fn parse_narthex_series_input_concurrency(
+    extensions: &HashMap<String, String>,
+) -> Result<Option<NonZeroUsize>> {
+    let Some(value) = extensions.get(NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY) else {
+        return Ok(None);
+    };
+    let limit = value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .filter(|limit| limit.get() <= tokio::sync::Semaphore::MAX_PERMITS)
+        .ok_or_else(|| {
+            invalid_query_context_extension(format!(
+                "Invalid value for {}: {value} (expected a positive integer no greater than {})",
+                NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY,
+                tokio::sync::Semaphore::MAX_PERMITS
+            ))
+        })?;
+    Ok(Some(limit))
+}
+
 fn parse_bool(option_name: &str, value: &str) -> Result<bool> {
     match value {
         v if v.eq_ignore_ascii_case("true") => Ok(true),
@@ -592,6 +624,7 @@ impl ExtensionOptions for ScheduledTimeExtension {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NativePromqlExtension {
     pub(crate) requested: bool,
+    pub(crate) input_concurrency: Option<NonZeroUsize>,
 }
 
 impl ConfigExtension for NativePromqlExtension {
@@ -1090,6 +1123,32 @@ experimental_memory_pool_policy = "fair"
     #[test]
     fn test_native_promql_is_off_by_default() {
         assert!(!QueryOptions::default().experimental_native_promql);
+    }
+
+    #[test]
+    fn test_parse_narthex_series_input_concurrency() {
+        assert_eq!(
+            None,
+            parse_narthex_series_input_concurrency(&HashMap::new()).unwrap()
+        );
+        let extensions = HashMap::from([(
+            NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY.to_string(),
+            " 2 ".to_string(),
+        )]);
+        assert_eq!(
+            Some(NonZeroUsize::new(2).unwrap()),
+            parse_narthex_series_input_concurrency(&extensions).unwrap()
+        );
+        for value in ["0", "-1", "", "many"] {
+            let extensions = HashMap::from([(
+                NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY.to_string(),
+                value.to_string(),
+            )]);
+            assert!(
+                parse_narthex_series_input_concurrency(&extensions).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

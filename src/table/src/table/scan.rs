@@ -64,7 +64,7 @@ use datafusion_physical_plan::{
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::compute::SortOptions;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
+use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
@@ -967,6 +967,15 @@ impl SeriesScanExec {
 
     pub fn series_schema(&self) -> &Arc<SeriesSchema> {
         &self.series_schema
+    }
+
+    /// Returns whether this leaf reads Narthex's prepared-series source.
+    ///
+    /// Narthex prepared scans create one independent reader per partition. Legacy per-series
+    /// distributors share one producer across partitions, so callers must not throttle those
+    /// partition reads independently.
+    pub fn is_narthex_prepared_scan(&self) -> bool {
+        SeriesIdentityEncoding::from_schema(&self.arrow_schema) == SeriesIdentityEncoding::MetricId
     }
 
     /// Returns the producer ordering captured when this scan was prepared.

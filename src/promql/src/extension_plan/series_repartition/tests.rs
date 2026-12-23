@@ -1115,6 +1115,7 @@ async fn aggregate_state_slice_wrappers_remain_charged_until_terminal_cleanup() 
         Some(Arc::clone(&wire)),
         &context,
         InputRead::Frames,
+        None,
     )
     .unwrap();
     let owner = Routing::new(2).output_labels(&labels("many-slice-wrappers"));
@@ -3174,6 +3175,7 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
         None,
         &context,
         InputRead::Frames,
+        None,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
@@ -4746,6 +4748,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
         None,
         &context,
         InputRead::Frames,
+        None,
     )
     .unwrap();
     let mut streams = Vec::new();
@@ -5752,6 +5755,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
         None,
         &context,
         InputRead::Frames,
+        None,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
@@ -5987,6 +5991,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         None,
         &context,
         InputRead::Frames,
+        None,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
@@ -7268,4 +7273,94 @@ fn raw_identity_charges_only_its_slice_and_detaches_owner() {
     };
     assert_eq!(key, chunk.identity);
     assert!(key.retained_bytes() < frame.len());
+}
+
+#[tokio::test]
+async fn input_concurrency_cap_holds_and_all_partitions_complete() {
+    const PARTITIONS: usize = 4;
+    for limit in [1usize, 2usize] {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let switches = (0..PARTITIONS)
+            .map(|_| Arc::new(Switch::default()))
+            .collect::<Vec<_>>();
+        let switch_handles = switches.clone();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let record = Arc::clone(&opened);
+        let child = TestChild::evaluated(schema(), PARTITIONS, move |partition| {
+            let active = {
+                let mut open = record.lock().unwrap();
+                open.push(partition);
+                open.len() - dropped.load(Ordering::SeqCst)
+            };
+            assert!(
+                active <= limit,
+                "cap admitted {active} concurrent readers with limit {limit}"
+            );
+            GatedScript {
+                before: Vec::<Step>::new().into_iter(),
+                after: vec![Step::chunk(chunk(
+                    labels(&format!("cap-{partition}")),
+                    0,
+                    1,
+                    true,
+                ))]
+                .into_iter(),
+                switch: Arc::clone(&switches[partition]),
+                dropped: Arc::clone(&dropped),
+            }
+        });
+        let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let context = task_context(&pool);
+        let shared = SharedExecution::start(
+            &child,
+            Routing::new(1),
+            schema(),
+            None,
+            &context,
+            InputRead::Frames,
+            Some(std::num::NonZeroUsize::new(limit).unwrap()),
+        )
+        .unwrap();
+        wait_until("the configured cap opens", || {
+            opened.lock().unwrap().len() >= limit
+        })
+        .await;
+        let mut handled = 0;
+        while handled < PARTITIONS {
+            let pending = {
+                let opened_now = opened.lock().unwrap();
+                opened_now[handled..].to_vec()
+            };
+            if pending.is_empty() {
+                wait_until("the next capped reader opens", || {
+                    opened.lock().unwrap().len() > handled
+                })
+                .await;
+                continue;
+            }
+            for partition in &pending {
+                switch_handles[*partition].open();
+            }
+            handled += pending.len();
+        }
+        wait_until("every capped input ends", || producer_stopped(&shared)).await;
+        let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
+        let mut output = internal_stream(receiver, lease, pool.clone(), PARTITIONS);
+        let mut names = Vec::new();
+        while let Some(item) =
+            futures::future::poll_fn(|cx| Pin::new(&mut output).poll_next(cx)).await
+        {
+            let ReadyOutput::Evaluated(series) = item.expect("output succeeds") else {
+                panic!("an evaluated output carried a raw chunk");
+            };
+            names.push(series.metric.tags()[0].value.to_string());
+        }
+        names.sort();
+        assert_eq!(
+            (0..PARTITIONS)
+                .map(|partition| format!("cap-{partition}"))
+                .collect::<Vec<_>>(),
+            names
+        );
+    }
 }

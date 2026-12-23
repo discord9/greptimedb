@@ -2429,6 +2429,24 @@ fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
 }
 
 impl FusedSeriesExec {
+    /// Returns whether this node is one evaluated single-input tree reading one direct Narthex
+    /// prepared per-series scan through cooperative wrappers.
+    ///
+    /// A second input, nested fused node, raw source, aggregate-state output or legacy scan
+    /// distributor is refused.
+    pub(crate) fn has_direct_narthex_prepared_scan_input(&self) -> bool {
+        self.inputs.len() == 1
+            && self.series_schemas.len() == 1
+            && self.format == FusedOutputFormat::SeriesFrame
+            && matches!(
+                &self.tree.root().output,
+                NativeType::Samples(schema) if schema.eval_grid.is_some()
+            )
+            && self.tree.root().inputs().len() == 1
+            && crate::extension_plan::raw_series_source::series_scan(self.inputs[0].0.as_ref())
+                .is_some_and(SeriesScanExec::is_narthex_prepared_scan)
+    }
+
     /// Returns whether each output series identity is confined to one input partition.
     ///
     /// This is true only for a single per-series scan whose bound tags cover its primary key, a raw

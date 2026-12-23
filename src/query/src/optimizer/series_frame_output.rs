@@ -19,7 +19,9 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{DataFusionError, Result as DfResult};
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
-use promql::extension_plan::{RawSeriesSourceExec, SeriesRepartitionExec};
+use promql::extension_plan::{FusedSeriesExec, RawSeriesSourceExec, SeriesRepartitionExec};
+
+use crate::options::NativePromqlExtension;
 
 /// Ensures a multi-partition series-frame *root* is emitted through one output partition.
 ///
@@ -44,7 +46,7 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let schema = plan.schema();
         if !schema
@@ -84,12 +86,19 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
             .is_some_and(RawSeriesSourceExec::is_per_series_scan)
             || plan.downcast_ref::<SeriesRepartitionExec>().is_some()
             || plan
-                .downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                .downcast_ref::<FusedSeriesExec>()
                 .is_some_and(|fused| fused.has_partition_disjoint_identities());
         if completion {
-            Ok(Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(
-                plan, 1,
-            )?))
+            let input_concurrency = config
+                .extensions
+                .get::<NativePromqlExtension>()
+                .and_then(|extension| extension.input_concurrency);
+            let router = SeriesRepartitionExec::try_new_complete_disjoint(plan, 1)?;
+            let router = match input_concurrency {
+                Some(limit) => router.with_input_concurrency(limit),
+                None => router,
+            };
+            Ok(Arc::new(router))
         } else {
             Ok(Arc::new(SeriesRepartitionExec::try_new(plan, 1)?))
         }
@@ -140,7 +149,7 @@ mod tests {
         ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanRequest};
-    use table::table::scan::RegionScanExec;
+    use table::table::scan::{RegionScanExec, SeriesScanExec};
 
     use super::*;
 
@@ -228,6 +237,7 @@ mod tests {
     struct RawSeriesScanner {
         metadata: RegionMetadataRef,
         properties: ScannerProperties,
+        narthex: bool,
     }
 
     impl DisplayAs for RawSeriesScanner {
@@ -280,6 +290,21 @@ mod tests {
             Ok(Some(series_schema()))
         }
 
+        fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+            if self.narthex {
+                datatypes::series::frame::SeriesIdentityEncoding::MetricId
+            } else {
+                datatypes::series::frame::SeriesIdentityEncoding::PrimaryKey
+            }
+        }
+
+        fn raw_series_has_explicit_labels(
+            &self,
+            _label_source: &RawLabelSource,
+        ) -> std::result::Result<bool, BoxedError> {
+            Ok(self.narthex)
+        }
+
         fn has_predicate_without_region(&self) -> bool {
             true
         }
@@ -302,9 +327,19 @@ mod tests {
 
     /// A region's native raw-series leaf over `partitions` scan partitions.
     fn series_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        series_scan_with(partitions, false)
+    }
+
+    /// A Narthex prepared raw-series leaf over `partitions` scan partitions.
+    fn narthex_series_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        series_scan_with(partitions, true)
+    }
+
+    fn series_scan_with(partitions: usize, narthex: bool) -> Arc<dyn ExecutionPlan> {
         let scanner = RawSeriesScanner {
             metadata: region_metadata(),
             properties: ScannerProperties::new(vec![vec![]; partitions], false, 0),
+            narthex,
         };
         let scan = Arc::new(
             RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
@@ -666,6 +701,52 @@ mod tests {
             router.identity_completion(),
             "a name-dropping window over a single bound metric still owns each identity in one \
              partition"
+        );
+    }
+
+    #[test]
+    fn narthex_input_cap_is_effective_only_for_the_direct_narthex_shape_below_partitions() {
+        let limit = std::num::NonZeroUsize::new(1).unwrap();
+        let optimize = |scan: Arc<dyn ExecutionPlan>, cap| {
+            let labels = scan
+                .downcast_ref::<SeriesScanExec>()
+                .expect("the fixture is a series scan")
+                .label_source()
+                .clone();
+            let root = fused_rate_root_over(scan, labels);
+            let mut config = ConfigOptions::default();
+            config.extensions.insert(NativePromqlExtension {
+                requested: true,
+                input_concurrency: Some(cap),
+            });
+            SeriesFrameOutput.optimize(root, &config).unwrap()
+        };
+        let narthex = optimize(narthex_series_scan(4), limit);
+        assert_eq!(
+            Some(limit),
+            narthex
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency()
+        );
+        let legacy = optimize(series_scan(4), limit);
+        assert_eq!(
+            None,
+            legacy
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency()
+        );
+        let capped_at_width = optimize(
+            narthex_series_scan(2),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        );
+        assert_eq!(
+            None,
+            capped_at_width
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency()
         );
     }
 

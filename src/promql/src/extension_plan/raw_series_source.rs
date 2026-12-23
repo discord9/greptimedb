@@ -390,7 +390,7 @@ fn is_series_scan(plan: &dyn ExecutionPlan) -> bool {
     series_scan(plan).is_some()
 }
 
-fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
+pub(super) fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     match plan.downcast_ref::<CooperativeExec>() {
         Some(cooperative) => series_scan(cooperative.input().as_ref()),
         None => plan.downcast_ref::<SeriesScanExec>(),

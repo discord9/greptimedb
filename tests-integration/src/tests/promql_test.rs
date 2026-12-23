@@ -42,7 +42,7 @@ use datatypes::series::time::GridSpec;
 use frontend::instance::Instance;
 use query::datafusion::{QUERY_FALLBACK_HINT, QUERY_PARALLELISM_HINT};
 use query::dist_plan::MergeScanExec;
-use query::options::QueryOptions;
+use query::options::{NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY, QueryOptions};
 use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
@@ -16510,6 +16510,44 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
     let matched = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}{{host=\"b\"}}[2m])");
     let matched_rows = native_result_rows(native_tql_output(&instance, &matched, true).await).await;
     assert_eq!(matched_rows, vec![(120_000, "b".to_string(), 80.0)]);
+    // The explicit cap reaches the DN's direct disjoint router and keeps all partitions.
+    let limit = std::num::NonZeroUsize::new(1).unwrap();
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    ctx.set_extension(
+        NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY,
+        limit.to_string(),
+    );
+    observer.clear();
+    let capped = native_result_rows(
+        instance
+            .do_query(&sql, Arc::new(ctx))
+            .await
+            .remove(0)
+            .expect("the capped native query runs"),
+    )
+    .await;
+    assert_eq!(capped, expected, "the capped query answers the fused sums");
+    let mut routers = Vec::new();
+    for plan in observer.region_plans() {
+        routers.extend(find_plan_nodes_over(
+            &plan,
+            "SeriesRepartitionExec",
+            "FusedSeriesExec",
+        ));
+    }
+    let router = routers
+        .into_iter()
+        .find(|node| {
+            node.downcast_ref::<promql::extension_plan::SeriesRepartitionExec>()
+                .is_some_and(|router| router.effective_input_concurrency() == Some(limit))
+        })
+        .expect("the DN router carries the effective cap");
+    assert!(
+        router.children()[0].output_partitioning().partition_count() > 1,
+        "the capped router keeps its multiple physical partitions"
+    );
 }
 
 /// Read the second write from memory with and without a preceding indexed SST.

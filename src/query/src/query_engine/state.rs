@@ -94,6 +94,7 @@ use crate::optimizer::windowed_sort::WindowedSortPhysicalRule;
 use crate::options::{
     FactorizedJoinAggOptions, NativePromqlExtension, QueryMemoryPoolPolicy,
     QueryOptions as QueryOptionsNew, SliceAggCacheExtension,
+    parse_narthex_series_input_concurrency,
 };
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
@@ -467,12 +468,14 @@ impl QueryEngineState {
             // Neither source states it, so the engine-wide default answers.
             None => self.experimental_native_promql(),
         };
+        let input_concurrency = parse_narthex_series_input_concurrency(&options)?;
         state
             .config_mut()
             .options_mut()
             .extensions
             .insert(NativePromqlExtension {
                 requested: native_promql,
+                input_concurrency,
             });
         if let Some(enabled) = options.get("query.experimental_enable_factorized_join_agg") {
             state

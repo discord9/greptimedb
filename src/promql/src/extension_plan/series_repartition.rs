@@ -118,6 +118,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, ready};
@@ -136,6 +137,7 @@ use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{EmissionType, EvaluationType, SchedulingType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
@@ -148,12 +150,13 @@ use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::{SeriesLabels, SeriesOrdering};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use twox_hash::XxHash64;
 
 use crate::evaluated::EvaluatedChunk;
+use crate::extension_plan::FusedSeriesExec;
 use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
@@ -275,6 +278,16 @@ fn routed_input(
         });
     }
     let frames = input.execute(partition, Arc::clone(context))?;
+    routed_frames(frames, content, series_schema, state)
+}
+
+/// Decodes one partition's frame stream into the stream this node's chain assembly expects.
+fn routed_frames(
+    frames: SendableRecordBatchStream,
+    content: FrameContent,
+    series_schema: &Arc<SeriesSchema>,
+    state: Option<&Arc<AggregateStateSchema>>,
+) -> DataFusionResult<RoutedInput> {
     // The expected schema is a check and never an input: the decoder reads the frame's own
     // declaration, and a partition declaring another frame is refused here rather than routed
     // under labels it does not carry.
@@ -299,6 +312,57 @@ fn routed_input(
             RoutedInput::State(frames, Arc::clone(state), Arc::clone(series_schema))
         }
     })
+}
+
+/// One opened child partition carrying the permit that admitted it until the stream ends or drops.
+struct PermitFrames {
+    inner: Option<SendableRecordBatchStream>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Stream for PermitFrames {
+    type Item = DataFusionResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let polled = inner.as_mut().poll_next(cx);
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
+            Poll::Ready(other) => {
+                this.inner = None;
+                this.permit = None;
+                Poll::Ready(other)
+            }
+        }
+    }
+}
+
+/// Opens a child partition only after acquiring `semaphore`, holding the permit through EOF or drop.
+fn lazy_frames(
+    input: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: &Arc<TaskContext>,
+    semaphore: Arc<Semaphore>,
+) -> SendableRecordBatchStream {
+    let schema = input.schema();
+    let input = Arc::clone(input);
+    let context = Arc::clone(context);
+    let opened = futures::stream::once(async move {
+        let permit = semaphore.acquire_owned().await.map_err(|_| {
+            DataFusionError::Execution("SeriesRepartition input reader semaphore is closed".into())
+        })?;
+        let inner = input.execute(partition, context)?;
+        Ok::<_, DataFusionError>(PermitFrames {
+            inner: Some(inner),
+            permit: Some(permit),
+        })
+    })
+    .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(schema, opened))
 }
 
 /// A child's chunks, read as the series this node's chain assembly expects.
@@ -433,6 +497,9 @@ pub struct SeriesRepartitionExec {
     content: FrameContent,
     state: Option<Arc<AggregateStateSchema>>,
     ordering: SeriesOrdering,
+    /// Explicit cap on independent Narthex prepared scan readers when this node is the direct
+    /// evaluated single-output disjoint router over that shape.
+    input_concurrency: Option<NonZeroUsize>,
     /// Started by the first `execute` call, since the output partitions share one read of the child.
     shared: Mutex<Option<Arc<SharedExecution>>>,
     properties: Arc<PlanProperties>,
@@ -490,7 +557,23 @@ impl SeriesRepartitionExec {
                 ));
             }
         };
-        Self::try_new_with_completion(input, outputs, policy, IdentityCompletion::CompleteDisjoint)
+        Self::try_new_with_completion(
+            input,
+            outputs,
+            policy,
+            IdentityCompletion::CompleteDisjoint,
+            None,
+        )
+    }
+
+    /// Caps concurrent independent Narthex prepared scan readers.
+    ///
+    /// The cap is honored only by a direct single-output evaluated CompleteDisjoint router over a
+    /// single-input evaluated fused node whose leaf is a direct Narthex prepared per-series scan
+    /// through cooperative wrappers. Any other shape keeps its existing input execution.
+    pub fn with_input_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.input_concurrency = Some(concurrency);
+        self
     }
 
     /// Creates the node with an explicit content-compatible routing policy.
@@ -504,6 +587,7 @@ impl SeriesRepartitionExec {
             outputs,
             routing_policy,
             IdentityCompletion::MergeInputs,
+            None,
         )
     }
 
@@ -512,6 +596,7 @@ impl SeriesRepartitionExec {
         outputs: usize,
         routing_policy: SeriesRouting,
         identity_completion: IdentityCompletion,
+        input_concurrency: Option<NonZeroUsize>,
     ) -> DataFusionResult<Self> {
         if outputs == 0 {
             return Err(DataFusionError::Plan(
@@ -652,6 +737,7 @@ impl SeriesRepartitionExec {
             content,
             state,
             ordering,
+            input_concurrency,
             shared: Mutex::new(None),
             properties,
         })
@@ -669,6 +755,27 @@ impl SeriesRepartitionExec {
     /// How many output partitions this node has.
     pub fn outputs(&self) -> usize {
         self.properties.partitioning.partition_count()
+    }
+
+    /// The cap this node will enforce, qualified against the actual child and partition layout.
+    ///
+    /// `None` when no cap was configured, the node is not the direct evaluated single-output
+    /// `CompleteDisjoint` shape over a Narthex prepared fused scan, or the cap covers every partition
+    /// and would leave execution eager.
+    pub fn effective_input_concurrency(&self) -> Option<NonZeroUsize> {
+        let limit = self.input_concurrency?;
+        let partitions = self.input.properties().partitioning.partition_count();
+        if limit.get() >= partitions
+            || self.identity_completion != IdentityCompletion::CompleteDisjoint
+            || self.outputs() != 1
+            || self.content != FrameContent::Evaluated
+        {
+            return None;
+        }
+        self.input
+            .downcast_ref::<FusedSeriesExec>()
+            .is_some_and(FusedSeriesExec::has_direct_narthex_prepared_scan_input)
+            .then_some(limit)
     }
 
     /// The queue of `partition` and the lease on this read that reading it takes.
@@ -703,6 +810,7 @@ impl SeriesRepartitionExec {
                     self.state.clone(),
                     context,
                     read,
+                    self.effective_input_concurrency(),
                 )?);
             }
             let shared = Arc::clone(state.as_ref().expect("the execution was just started"));
@@ -863,6 +971,7 @@ impl ExecutionPlan for SeriesRepartitionExec {
             self.outputs(),
             self.routing_policy.clone(),
             self.identity_completion,
+            self.input_concurrency,
         )?))
     }
 
@@ -1235,6 +1344,7 @@ impl SharedExecution {
         state: Option<Arc<AggregateStateSchema>>,
         context: &Arc<TaskContext>,
         read: InputRead,
+        input_concurrency: Option<NonZeroUsize>,
     ) -> DataFusionResult<Arc<Self>> {
         // What the child carries is what it declares, not what the policy suggests: a raw frame
         // can be routed by a match key too, so the policy no longer names the content.
@@ -1247,23 +1357,36 @@ impl SharedExecution {
         let partitions = input.properties().partitioning.partition_count();
         // Raw frames can be packed from the merged chunks. Aggregate-state frame
         // output forwards the child's state batches directly.
-        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+        let hand_over = if input_concurrency.is_none()
+            && (read == InputRead::Chunks || content == FrameContent::Raw)
+        {
             series_execution_plan(input.as_ref())
         } else {
             None
         };
+        let semaphore = input_concurrency
+            .map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
         let mut streams = Vec::with_capacity(partitions);
         for child_partition in 0..partitions {
-            streams.push(routed_input(
-                input,
-                hand_over,
-                content,
-                &series_schema,
-                state.as_ref(),
-                declared_ordering,
-                child_partition,
-                context,
-            )?);
+            let routed = match &semaphore {
+                Some(semaphore) => routed_frames(
+                    lazy_frames(input, child_partition, context, Arc::clone(semaphore)),
+                    content,
+                    &series_schema,
+                    state.as_ref(),
+                )?,
+                None => routed_input(
+                    input,
+                    hand_over,
+                    content,
+                    &series_schema,
+                    state.as_ref(),
+                    declared_ordering,
+                    child_partition,
+                    context,
+                )?,
+            };
+            streams.push(routed);
         }
         let mut senders = Vec::with_capacity(routing.outputs);
         let mut receivers = Vec::with_capacity(routing.outputs);
