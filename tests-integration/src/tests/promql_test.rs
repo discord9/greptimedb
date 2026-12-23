@@ -26,6 +26,7 @@ use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
+use common_query::native_histogram::NativeHistogram;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
@@ -6067,13 +6068,14 @@ async fn native_promql_kind_rules_match_legacy() {
 ///
 /// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
 /// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
-/// stays a histogram, and the existing plan's rows say so. Prometheus also defines a per-point scale
-/// of a histogram, but the dynamic-scalar kernel errors on a non-float sample instead of scaling it
-/// (`#10812`), so the same pair under `time()` is refused and only the existing plan answers it.
+/// stays a histogram, and the existing plan's rows say so. A per-point `time()` reaches each
+/// histogram sample with the same forms, so the composed pair scales and divides the histogram's
+/// buckets, count, sum and labels itself; the reverse division has no histogram form in Prometheus
+/// and drops the histogram samples instead of reaching the existing plan.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_composed_scalar_operand_matches_legacy() {
     use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
-    use api::greptime_proto::io::prometheus::write::v2::{Histogram, Sample};
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram, Sample};
     use axum::body::{Body, to_bytes};
     use http::Request;
     use prost::Message;
@@ -6091,6 +6093,8 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
     let router = server.build(server.make_app()).unwrap();
     // One histogram metric and one float metric, written through the remote-write endpoint so both
     // tables carry one layout: a difference in the answers is then not a difference in the fixture.
+    // The histogram holds `zero_count = 2` and one observation in each schema-0 bucket `(0.5, 1]`
+    // and `(1, 2]`, so its `count = 4` and `sum = 8` scale and divide bucket by bucket.
     for request in [
         remote_write_v2::request_with_labels_and_histograms(
             vec![("__name__", "scalar_hist"), ("job", "api"), ("host", "a")],
@@ -6099,8 +6103,14 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
                 .map(|timestamp| Histogram {
                     timestamp,
                     count: Some(Count::CountInt(4)),
-                    zero_count: Some(ZeroCount::ZeroCountInt(4)),
+                    zero_count: Some(ZeroCount::ZeroCountInt(2)),
                     sum: 8.0,
+                    schema: 0,
+                    positive_spans: vec![BucketSpan {
+                        offset: 0,
+                        length: 2,
+                    }],
+                    positive_deltas: vec![1, 0],
                     ..Default::default()
                 })
                 .collect(),
@@ -6172,10 +6182,8 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
     );
 
     // `time()` is the step in seconds - `600` and `1200` here - so the divisor meets the histogram's
-    // samples one point at a time. That per-point scale is what Prometheus defines, but the
-    // dynamic-scalar kernel errors on a non-float sample instead of scaling it (`#10812`), so the
-    // native route refuses the pair and the rows read through `native = false` are the expectations
-    // below.
+    // samples one point at a time. The native pair scales the buckets, count and sum by the matched
+    // float and then divides each field by its own step, keeping the `job` label.
     let expression = "(scalar_hist * on(job) scalar_float) / time()";
     let expected = vec![
         (
@@ -6183,28 +6191,96 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
             vec!["job=api".to_string()],
             8.0 / 600.0,
             16.0 / 600.0,
+            4.0 / 600.0,
+            vec![2.0 / 600.0, 2.0 / 600.0],
         ),
         (
             1_200_000,
             vec!["job=api".to_string()],
             12.0 / 1200.0,
             24.0 / 1200.0,
+            6.0 / 1200.0,
+            vec![3.0 / 1200.0, 3.0 / 1200.0],
         ),
     ];
     let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
-    assert_native_decline(
-        &instance,
-        &sql,
-        "histogram_over_a_dynamic_scalar",
-        expression,
-    )
-    .await;
     observer.clear();
-    let rows = histogram_label_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(expected, rows, "{expression}");
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_bucket_rows(native).await;
+    assert_eq!(expected, native_rows, "{expression}");
+    observer.clear();
+    let legacy_rows = histogram_bucket_rows(native_tql_output(&instance, &sql, false).await).await;
     assert!(
         observer.fused().is_none(),
         "{expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        native_rows, legacy_rows,
+        "{expression} must answer the existing plan's rows row for row"
+    );
+
+    // `* time()` scales each histogram by its own step, bucket by bucket.
+    let expression = "(scalar_hist * on(job) scalar_float) * time()";
+    let expected = vec![
+        (
+            600_000,
+            vec!["job=api".to_string()],
+            4800.0,
+            9600.0,
+            2400.0,
+            vec![1200.0, 1200.0],
+        ),
+        (
+            1_200_000,
+            vec!["job=api".to_string()],
+            14_400.0,
+            28_800.0,
+            7_200.0,
+            vec![3600.0, 3600.0],
+        ),
+    ];
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_bucket_rows(native).await;
+    assert_eq!(expected, native_rows, "{expression}");
+    observer.clear();
+    let legacy_rows = histogram_bucket_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert!(
+        observer.fused().is_none(),
+        "{expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        native_rows, legacy_rows,
+        "{expression} must answer the existing plan's rows row for row"
+    );
+
+    // Prometheus defines no scalar-left division of a histogram: `time() / histogram` drops the
+    // histogram samples, so the native route answers no row rather than leaving the statement to
+    // the existing plan.
+    let expression = "time() / (scalar_hist * on(job) scalar_float)";
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    assert_eq!(
+        0,
+        answer_rows(native).await,
+        "{expression} drops every histogram sample, as Prometheus does"
     );
 
     // A scalar over a float metric still runs natively, and a composed operand of one keeps its node.
@@ -6823,12 +6899,12 @@ async fn native_promql_composed_grouped_and_multi_selector_operands() {
     );
 }
 
-/// The rows of a histogram-answering PromQL result, read by column kind rather than by name.
+/// The rows of a histogram-answering PromQL answer, read by column kind rather than by name.
 ///
 /// The two routes name their value column differently - the compiled field of a native plan against
 /// the legacy expression text - and order their columns differently, so each row is flattened to
-/// its timestamp, its labels as `name=value`, and the histogram's count and sum.
-async fn histogram_label_rows(output: Output) -> Vec<(i64, Vec<String>, f64, f64)> {
+/// its timestamp, its labels as `name=value`, and the decoded histogram.
+async fn histogram_rows(output: Output) -> Vec<(i64, Vec<String>, NativeHistogram)> {
     use common_query::native_histogram::read_histogram;
     use datatypes::arrow::array::StructArray;
 
@@ -6876,11 +6952,39 @@ async fn histogram_label_rows(output: Output) -> Vec<(i64, Vec<String>, f64, f64
             }
             labels.sort();
             let histogram = read_histogram(histogram, row).unwrap().unwrap();
-            rows.push((time.value(row), labels, histogram.count, histogram.sum));
+            rows.push((time.value(row), labels, histogram));
         }
     }
     rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     rows
+}
+
+/// The rows of a histogram-answering PromQL result as its timestamp, labels, count and sum.
+async fn histogram_label_rows(output: Output) -> Vec<(i64, Vec<String>, f64, f64)> {
+    histogram_rows(output)
+        .await
+        .into_iter()
+        .map(|(time, labels, histogram)| (time, labels, histogram.count, histogram.sum))
+        .collect()
+}
+
+/// [`histogram_label_rows`] with the bucket payload: count, sum, zero count, and the absolute
+/// positive bucket counts in layout order.
+async fn histogram_bucket_rows(output: Output) -> Vec<(i64, Vec<String>, f64, f64, f64, Vec<f64>)> {
+    histogram_rows(output)
+        .await
+        .into_iter()
+        .map(|(time, labels, histogram)| {
+            (
+                time,
+                labels,
+                histogram.count,
+                histogram.sum,
+                histogram.zero_count,
+                histogram.positive_buckets,
+            )
+        })
+        .collect()
 }
 
 /// The rows of the repeated-selector fixture, inserted into the one logical table

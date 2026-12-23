@@ -19559,21 +19559,72 @@ async fn native_composed_binary_refuses_a_scalar_operand_that_reads_data() {
     }
 }
 
-/// A histogram meets only a constant scalar natively.
+/// A composed histogram frame broadcasts a per-point scalar with the forms a constant has.
 ///
-/// Prometheus does define a per-point scale of a histogram, but the dynamic-scalar kernel errors on
-/// a non-float sample rather than scaling it (`#10812`), so the pair is refused with that cause. A
-/// constant still scales a histogram: that is the literal kernel, which answers a histogram.
+/// `time()` reaches each histogram sample point by point: `*` scales on either side and `/`
+/// divides a histogram on the left, all answering a histogram. Prometheus defines no scalar-left
+/// division of a histogram, so that pair answers the empty float layout and the runtime drops the
+/// samples, as it does for `2 / hist`.
 #[tokio::test]
-async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
-    for query in [
-        "(hist * on(tag_0) floats) / time()",
-        "(hist * on(tag_0) floats) * time()",
+async fn native_composed_binary_broadcasts_a_dynamic_scalar_over_a_histogram() {
+    for (query, scalar_on_the_left, histogram) in [
+        ("(hist * on(tag_0) floats) / time()", false, true),
+        ("(hist * on(tag_0) floats) * time()", false, true),
+        ("time() * (hist * on(tag_0) floats)", true, true),
+        ("time() / (hist * on(tag_0) floats)", true, false),
     ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("Join:"), "{query}: {display}");
+        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        let NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } = &fused.tree().root().expr
+        else {
+            panic!("{query}: the statement root is the broadcast: {display}");
+        };
+        // The scalar side carries no labels, so the pair matches nothing and fills nothing.
+        assert!(
+            matches!(matching.labels, MatchingLabels::Ignoring(ref names) if names.is_empty())
+                && matching.cardinality == Cardinality::OneToOne
+                && matching.fill == FillValues::default(),
+            "{query}: a broadcast pairs no series: {display}"
+        );
+        let (vector, scalar) = if scalar_on_the_left {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        assert!(
+            matches!(vector.expr, NativeExpr::Input(_)),
+            "{query}: the frame side is the node's one input: {display}"
+        );
+        assert!(
+            matches!(scalar.expr, NativeExpr::EvalTime { .. }),
+            "{query}: the scalar side is `time()`: {display}"
+        );
+        // The scalar is not a child: only the frame side reads an input, and that input is the
+        // composed operand frame rather than one tree over both selectors.
+        assert_eq!(1, fused.children().len(), "{query}: {display}");
+        let operand = find_fused_series(&fused.children()[0])
+            .unwrap_or_else(|| panic!("{query}: missing operand frame: {display}"));
         assert_eq!(
-            "histogram_over_a_dynamic_scalar",
-            native_decline_reason(query, native_mixed_kind_provider().await).await,
-            "`{query}`: the dynamic-scalar kernel does not scale a histogram"
+            promql::extension_plan::FusedOutputFormat::SeriesFrame,
+            operand.format(),
+            "{query}: {display}"
+        );
+        assert_eq!(
+            &if histogram {
+                native_histogram_value_type().as_arrow_type()
+            } else {
+                ArrowDataType::Float64
+            },
+            native_value_field(fused, query).data_type(),
+            "{query}: the pair answers the histogram or the empty float layout: {display}"
         );
     }
 
