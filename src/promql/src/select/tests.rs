@@ -25,8 +25,9 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 
 use super::{
-    GroupKey, Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, group_key,
+    GroupKey, Grouping, LabelMatcher, MatchOp, SortOrder, Stats, absent, absent_labels, group_key,
     limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk, topk_at,
+    topk_impl,
 };
 use crate::golden::{fold_pieces, parse_metric as metric};
 use crate::grid_series::reference::{
@@ -472,11 +473,18 @@ fn topk_ranks_a_point_with_a_partial_selection() {
         })
         .collect();
 
-    calls::take_label_lists();
-    calls::take_ranks();
-    let kept = topk(8.0, true, &Grouping::By(Vec::new()), &schema, &series).unwrap();
-    let lists = calls::take_label_lists();
-    let comparisons = calls::take_ranks();
+    let mut stats = Stats::default();
+    let kept = topk_impl(
+        8.0,
+        true,
+        &Grouping::By(Vec::new()),
+        &schema,
+        &series,
+        &mut stats,
+    )
+    .unwrap();
+    let lists = stats.label_lists;
+    let comparisons = stats.ranks;
 
     let mut kept = rendered(&kept);
     kept.sort();
@@ -499,6 +507,11 @@ fn topk_ranks_a_point_with_a_partial_selection() {
         "topk rebuilt a series' label list instead of reading the one it built"
     );
     // A full sort would make O(n log n) comparisons.
+    assert!(
+        comparisons > 0,
+        "topk recorded no candidate comparisons for {} series",
+        series.len()
+    );
     assert!(
         comparisons <= 4 * series.len(),
         "topk compared {comparisons} candidate pairs to select 8 of {}",

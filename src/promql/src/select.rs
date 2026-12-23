@@ -74,8 +74,20 @@ pub fn topk(
     schema: &SeriesSchema,
     series: &[Series],
 ) -> Result<Vec<Series>> {
+    let mut stats = Stats::default();
+    topk_impl(k, top, grouping, schema, series, &mut stats)
+}
+
+fn topk_impl(
+    k: f64,
+    top: bool,
+    grouping: &Grouping,
+    schema: &SeriesSchema,
+    series: &[Series],
+    stats: &mut Stats,
+) -> Result<Vec<Series>> {
     let k = k_param(k, series.len())?;
-    topk_at(|_| Ok(k), top, grouping, schema, series)
+    topk_at_with_stats(|_| Ok(k), top, grouping, schema, series, stats)
 }
 
 /// `topk`/`bottomk` with `k` evaluated independently at each grid point, ordered as [`topk`] does.
@@ -86,13 +98,25 @@ pub fn topk_at(
     schema: &SeriesSchema,
     series: &[Series],
 ) -> Result<Vec<Series>> {
+    let mut stats = Stats::default();
+    topk_at_with_stats(k_at, top, grouping, schema, series, &mut stats)
+}
+
+fn topk_at_with_stats(
+    k_at: impl Fn(usize) -> Result<Option<usize>>,
+    top: bool,
+    grouping: &Grouping,
+    schema: &SeriesSchema,
+    series: &[Series],
+    stats: &mut Stats,
+) -> Result<Vec<Series>> {
     single_field(schema, "topk/bottomk")?;
     let points = grid_points(schema, series)?;
     let mut order: Vec<usize> = (0..series.len()).collect();
     // Built once per series and shared by the sort and the grouping.
     let mut label_sets: Vec<Vec<(Arc<str>, Arc<str>)>> = series
         .iter()
-        .map(|item| labels_with_name(&item.metric))
+        .map(|item| labels_with_name(&item.metric, stats))
         .collect();
     order.sort_by(|&a, &b| label_sets[a].cmp(&label_sets[b]));
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
@@ -138,7 +162,7 @@ pub fn topk_at(
             let boundary = (k < candidates.len()).then(|| {
                 values.clear();
                 values.extend(candidates.iter().map(|candidate| candidate.2));
-                values.select_nth_unstable_by(k, |a, b| rank(*a, *b, top));
+                values.select_nth_unstable_by(k, |a, b| rank(*a, *b, top, stats));
                 values[k]
             });
             // Values equal to the boundary inside the front are the slots left for ties; the scan
@@ -146,13 +170,13 @@ pub fn topk_at(
             let mut tied = match boundary {
                 Some(boundary) => values[..k]
                     .iter()
-                    .filter(|&&value| rank(value, boundary, top) == Ordering::Equal)
+                    .filter(|&&value| rank(value, boundary, top, stats) == Ordering::Equal)
                     .count(),
                 None => 0,
             };
             for &(member, row, value) in &candidates {
                 if let Some(boundary) = boundary {
-                    match rank(value, boundary, top) {
+                    match rank(value, boundary, top, stats) {
                         Ordering::Less => {}
                         Ordering::Equal if tied > 0 => tied -= 1,
                         _ => continue,
@@ -165,7 +189,7 @@ pub fn topk_at(
             }
             if points == 1 {
                 // `candidates` is in label order, so a stable sort leaves tied values in that order.
-                kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top));
+                kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top, stats));
                 order.extend(kept.iter().map(|&(member, _)| member));
             }
         }
@@ -311,7 +335,7 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
 /// name and value prefixed by its length. `limit_ratio` and `limitk` both select by it.
 fn label_hash(metric: &SeriesLabels) -> u64 {
     let mut data = Vec::new();
-    for (name, value) in labels_with_name(metric) {
+    for (name, value) in labels_with_name(metric, &mut Stats::default()) {
         // Prometheus label sets hold no empty value.
         if value.is_empty() {
             continue;
@@ -572,9 +596,8 @@ fn float_samples(schema: &SeriesSchema, series: Series) -> Result<Option<Series>
 const GO_NAN: f64 = f64::from_bits(0x7FF8_0000_0000_0001);
 
 /// The order of `a` and `b` for `topk` (`top`) or `bottomk`; NaN ranks last for both.
-fn rank(a: f64, b: f64, top: bool) -> Ordering {
-    #[cfg(test)]
-    calls::record_rank();
+fn rank(a: f64, b: f64, top: bool, stats: &mut Stats) -> Ordering {
+    stats.record_rank();
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -640,7 +663,7 @@ pub(crate) fn validate_topk_parameters(values: &[Option<f64>]) -> Result<()> {
 type GroupKey = Vec<(Arc<str>, Arc<str>)>;
 
 fn group_key(metric: &SeriesLabels, grouping: &Grouping) -> GroupKey {
-    group_key_from(&labels_with_name(metric), grouping)
+    group_key_from(&labels_with_name(metric, &mut Stats::default()), grouping)
 }
 
 fn group_key_from(labels: &[(Arc<str>, Arc<str>)], grouping: &Grouping) -> GroupKey {
@@ -660,9 +683,8 @@ fn group_key_from(labels: &[(Arc<str>, Arc<str>)], grouping: &Grouping) -> Group
 }
 
 /// The label pairs of `metric` with `__name__` among them, sorted by name.
-fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
-    #[cfg(test)]
-    calls::record_label_list();
+fn labels_with_name(metric: &SeriesLabels, stats: &mut Stats) -> Vec<(Arc<str>, Arc<str>)> {
+    stats.record_label_list();
     let mut labels: Vec<_> = metric
         .tags()
         .iter()
@@ -795,31 +817,27 @@ fn cursor_value(cursor: &mut RowCursor<'_>, row: usize) -> Result<Option<f64>> {
     into_value(cursor.at(row))
 }
 
-/// Per-thread counts of label lists built and candidates compared, so tests can bound `topk`'s work.
-#[cfg(test)]
-pub(crate) mod calls {
-    use std::cell::Cell;
+/// Counters for one `topk`/`bottomk` call; tests read them to bound its work.
+#[derive(Default)]
+struct Stats {
+    #[cfg(test)]
+    label_lists: usize,
+    #[cfg(test)]
+    ranks: usize,
+}
 
-    thread_local! {
-        static LABEL_LISTS: Cell<usize> = const { Cell::new(0) };
-        static RANKS: Cell<usize> = const { Cell::new(0) };
+impl Stats {
+    fn record_label_list(&mut self) {
+        #[cfg(test)]
+        {
+            self.label_lists += 1;
+        }
     }
 
-    pub(crate) fn record_label_list() {
-        LABEL_LISTS.with(|lists| lists.set(lists.get() + 1));
-    }
-
-    pub(crate) fn record_rank() {
-        RANKS.with(|ranks| ranks.set(ranks.get() + 1));
-    }
-
-    /// Returns and resets the count.
-    pub(crate) fn take_label_lists() -> usize {
-        LABEL_LISTS.with(|lists| lists.replace(0))
-    }
-
-    /// Returns and resets the count.
-    pub(crate) fn take_ranks() -> usize {
-        RANKS.with(|ranks| ranks.replace(0))
+    fn record_rank(&mut self) {
+        #[cfg(test)]
+        {
+            self.ranks += 1;
+        }
     }
 }
