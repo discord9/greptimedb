@@ -28,8 +28,8 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridSpec};
 
 use super::{
-    AXIS_ROWS_READ, InstantCandidateSpan, info_sample_times, instant_candidate_span,
-    select_instants, timestamp_of_evaluated, timestamp_of_selection,
+    InstantCandidateSpan, info_sample_times, instant_candidate_span, select_instants,
+    select_instants_with_stats, timestamp_of_evaluated, timestamp_of_selection,
 };
 use crate::golden::blocks;
 use crate::grid_series::GridSeriesBuilder;
@@ -277,10 +277,10 @@ fn a_selection_reads_its_axis_once() {
     let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
     let read = |range: RangeInclusive<i64>, step: i64| -> u64 {
-        AXIS_ROWS_READ.set(0);
-        let (selected, _) = select(&times, &fields, range, step, 10, 0).unwrap();
+        let (selected, _, rows_read) =
+            select_instants_with_stats(&times, &fields, range, step, 10, 0).unwrap();
         assert!(!selected.is_empty(), "the selection is what reads the axis");
-        AXIS_ROWS_READ.get()
+        rows_read
     };
     assert_eq!(
         read(0..=rows as i64 - 1, 1),
@@ -366,15 +366,13 @@ fn single_point_selection_reads_only_its_candidate_row() {
     let rows = 5_000;
     let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
-    AXIS_ROWS_READ.set(0);
     let at = rows as i64 - 1;
-    let selected = select_instants(&times, &fields, at..=at, 1, 10, 0).unwrap();
-    assert_eq!(selected, (vec![rows as u64 - 1], vec![at]));
+    let (selected, timestamps, rows_read) =
+        select_instants_with_stats(&times, &fields, at..=at, 1, 10, 0).unwrap();
+    assert_eq!((selected, timestamps), (vec![rows as u64 - 1], vec![at]));
     assert_eq!(
-        AXIS_ROWS_READ.get(),
-        1,
-        "single point read {} rows of a {rows} row axis",
-        AXIS_ROWS_READ.get()
+        rows_read, 1,
+        "single point read {rows_read} rows of a {rows} row axis"
     );
 }
 

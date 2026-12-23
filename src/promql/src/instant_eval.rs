@@ -28,15 +28,21 @@ use crate::source::is_stale_sample;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-thread_local! {
-    /// Source rows consumed by the selection cursor on this thread.
-    pub(crate) static AXIS_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+/// What a selection examined, recorded by its caller instead of in a global.
+#[derive(Default)]
+struct SelectionStats {
+    /// Source rows the selection examined.
+    #[cfg(test)]
+    rows_read: u64,
 }
 
-fn row_read() {
-    #[cfg(test)]
-    AXIS_ROWS_READ.with(|count| count.set(count.get() + 1));
+impl SelectionStats {
+    fn row_read(&mut self) {
+        #[cfg(test)]
+        {
+            self.rows_read += 1;
+        }
+    }
 }
 
 /// Selects the one source row an anchored instant reads, with the lookback, offset and staleness
@@ -124,6 +130,49 @@ pub fn select_instants(
     lookback_ms: i64,
     offset_ms: i64,
 ) -> Result<(Vec<u64>, Vec<i64>)> {
+    select_instants_inner(
+        time,
+        fields,
+        range,
+        step_ms,
+        lookback_ms,
+        offset_ms,
+        &mut SelectionStats::default(),
+    )
+}
+
+/// [`select_instants`] plus the rows it read, so a test can assert it makes one pass over the axis.
+#[cfg(test)]
+pub(crate) fn select_instants_with_stats(
+    time: &(impl AsRef<[i64]> + ?Sized),
+    fields: &SeriesFields,
+    range: RangeInclusive<i64>,
+    step_ms: i64,
+    lookback_ms: i64,
+    offset_ms: i64,
+) -> Result<(Vec<u64>, Vec<i64>, u64)> {
+    let mut stats = SelectionStats::default();
+    let (indices, evaluation_timestamps) = select_instants_inner(
+        time,
+        fields,
+        range,
+        step_ms,
+        lookback_ms,
+        offset_ms,
+        &mut stats,
+    )?;
+    Ok((indices, evaluation_timestamps, stats.rows_read))
+}
+
+fn select_instants_inner(
+    time: &(impl AsRef<[i64]> + ?Sized),
+    fields: &SeriesFields,
+    range: RangeInclusive<i64>,
+    step_ms: i64,
+    lookback_ms: i64,
+    offset_ms: i64,
+    stats: &mut SelectionStats,
+) -> Result<(Vec<u64>, Vec<i64>)> {
     let start = *range.start();
     let end = *range.end();
     if step_ms <= 0 {
@@ -178,7 +227,7 @@ pub fn select_instants(
         if candidate_ts != expected && candidate_ts <= lower {
             return Ok((Vec::new(), Vec::new()));
         }
-        row_read();
+        stats.row_read();
         if fields
             .iter()
             .any(|field| is_stale_sample(&field.sample(candidate)))
@@ -206,7 +255,7 @@ pub fn select_instants(
                     }
                 };
             }
-            row_read();
+            stats.row_read();
             let point = timestamp as i128 + offset_ms as i128;
             if !stale
                 && (span.start..=span.end).contains(&point)
@@ -253,7 +302,7 @@ pub fn select_instants(
                 };
                 current_stale |= stale;
             }
-            row_read();
+            stats.row_read();
             cursor += 1;
         }
         let Some(candidate) = cursor.checked_sub(1) else {
