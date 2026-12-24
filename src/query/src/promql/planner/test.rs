@@ -23337,3 +23337,224 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
         );
     }
 }
+
+/// The distributed frontend of one ordinary non-append Mito table `some_metric` (one string key,
+/// one float field) with a single region that owns every series, and a time index that stores whole
+/// seconds so a stored tick is a countable unit.
+async fn dist_plain_metric_state(
+    partition_key_indices: Vec<usize>,
+    append_mode: bool,
+) -> (DfTableSourceProvider, QueryEngineState) {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    let columns = vec![
+        ColumnSchema::new(
+            "tag_0".to_string(),
+            ConcreteDataType::string_datatype(),
+            false,
+        ),
+        ColumnSchema::new(
+            "timestamp".to_string(),
+            ConcreteDataType::timestamp_second_datatype(),
+            false,
+        )
+        .with_time_index(true),
+        ColumnSchema::new(
+            "field_0".to_string(),
+            ConcreteDataType::float64_datatype(),
+            true,
+        ),
+    ];
+    let schema = Arc::new(Schema::new(columns));
+    let mut options = table::requests::TableOptions::default();
+    if append_mode {
+        options.extra_options.insert(
+            store_api::mito_engine_options::APPEND_MODE_KEY.to_string(),
+            "true".to_string(),
+        );
+    }
+    let table_meta = TableMetaBuilder::empty()
+        .schema(schema)
+        .primary_key_indices(vec![0])
+        .value_indices(vec![2])
+        .partition_key_indices(partition_key_indices)
+        .engine(MITO_ENGINE.to_string())
+        .options(options)
+        .next_column_id(1024)
+        .build()
+        .unwrap();
+    let table_info = TableInfoBuilder::default()
+        .table_id(1024)
+        .name("some_metric".to_string())
+        .meta(table_meta)
+        .build()
+        .unwrap();
+    assert!(
+        catalog_list
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "some_metric".to_string(),
+                table_id: 1024,
+                table: EmptyTable::from_table_info(&table_info),
+            })
+            .is_ok()
+    );
+    let state = dist_query_engine_state_with_single_region(catalog_list.clone(), table_info).await;
+    let provider = DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        QueryContext::arc(),
+        DummyDecoder::arc(),
+        false,
+    );
+    (provider, state)
+}
+
+/// `expr` over a grid of `points` one-second steps from the epoch.
+fn window_cost_stmt(expr: &str, points: u64) -> EvalStmt {
+    let step = Duration::from_secs(1);
+    EvalStmt {
+        expr: parser::parse(expr).unwrap(),
+        start: UNIX_EPOCH,
+        end: UNIX_EPOCH + step * (points.saturating_sub(1) as u32),
+        interval: step,
+        lookback_delta: Duration::from_secs(1),
+    }
+}
+
+/// Whether the fused node at `plan`'s root reads raw frames, which only the frontend can evaluate
+/// on; `Some(false)` when it reads a region's evaluated frames instead, `None` for any other plan.
+fn frontend_reads_raw_frames(plan: &LogicalPlan) -> Option<bool> {
+    let [child] = find_fused_series(plan)?.children() else {
+        return None;
+    };
+    match child {
+        LogicalPlan::Extension(Extension { node }) if node.as_any().is::<RawSeriesSource>() => {
+            Some(true)
+        }
+        LogicalPlan::Extension(Extension { node }) if node.as_any().is::<FusedSeries>() => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a fused node in `plan` evaluates a range window.
+fn holds_a_window(plan: &LogicalPlan) -> bool {
+    let own = matches!(
+        plan,
+        LogicalPlan::Extension(Extension { node })
+            if node.as_any().downcast_ref::<FusedSeries>().is_some_and(|fused| {
+                fused.tree().root().any(&|node| {
+                    matches!(
+                        node.expr,
+                        NativeExpr::Window { .. } | NativeExpr::ParameterizedWindow { .. }
+                    )
+                })
+            })
+    );
+    own || plan.inputs().into_iter().any(holds_a_window)
+}
+
+/// A root window over one proven whole-series scan is handed over by cost: `rate(some_metric[90s] @
+/// 1600)` reads ticks 1511..=1600 of a one-second time index, so the regions keep evaluating while
+/// the window publishes no more than 90 points per series, and the frontend reads the 90 stored
+/// samples instead once the grid is longer.
+#[tokio::test]
+async fn native_window_cost_switches_the_hand_over_on_the_stored_ticks() {
+    let query = "rate(some_metric[90s] @ 1600)";
+    for (points, raw) in [(1u64, false), (90, false), (101, true)] {
+        let (provider, state) = dist_plain_metric_state(vec![], false).await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &window_cost_stmt(query, points),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` on {points} points is not native: {display}"));
+        assert_eq!(
+            points,
+            fused.binding().grid.spec().len,
+            "`{query}` on {points} points: {display}"
+        );
+        assert_eq!(
+            Some(raw),
+            frontend_reads_raw_frames(&plan),
+            "`{query}` on {points} points: {display}"
+        );
+        // The analyzer is where a region gets its half of the plan, so it is also where a hand-over
+        // the cost did not choose would come back as a regional cut.
+        let analyzed = datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .unwrap();
+        let mut remote = Vec::new();
+        merge_scan_remote_inputs(&analyzed, &mut remote);
+        assert!(
+            !remote.is_empty(),
+            "`{query}` on {points} points reads a region: {}",
+            analyzed.display_indent()
+        );
+        for input in remote {
+            assert_eq!(
+                !raw,
+                holds_a_window(input),
+                "`{query}` on {points} points: the region must {} the window: {}",
+                if raw { "not evaluate" } else { "evaluate" },
+                input.display_indent()
+            );
+        }
+    }
+}
+
+/// The cost hand-over is the anchored, single-field window over an ordinary non-append key. A hull
+/// that grows with its own grid, an append-mode key that stores repeated ticks, and a partition key
+/// that can split one series across regions all keep the region-evaluated plan, whatever the counts
+/// on their own would say.
+#[tokio::test]
+async fn native_window_cost_leaves_other_shapes_on_the_region() {
+    for (case, partition_keys, append_mode, query) in [
+        (
+            "a window without a fixed `@` reads a hull that grows with its grid",
+            Vec::new(),
+            false,
+            "rate(some_metric[90s])",
+        ),
+        (
+            "an append-mode key stores repeated ticks",
+            Vec::new(),
+            true,
+            "rate(some_metric[90s] @ 1600)",
+        ),
+        (
+            "a partition key that is not a tag can split one series",
+            vec![1],
+            false,
+            "rate(some_metric[90s] @ 1600)",
+        ),
+    ] {
+        let (provider, state) = dist_plain_metric_state(partition_keys.clone(), append_mode).await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &window_cost_stmt(query, 101),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{case}: `{query}` plans natively: {error}"));
+        assert_eq!(
+            Some(false),
+            frontend_reads_raw_frames(&plan),
+            "{case}: {partition_keys:?}: {}",
+            plan.display_indent()
+        );
+    }
+}

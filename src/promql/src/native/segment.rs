@@ -47,6 +47,7 @@ use crate::native::plan::{
     fused_output_tags, map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
     samples_side,
 };
+use crate::raw_time::RawTimeUnit;
 use crate::vector_match::MatchingLabels;
 
 /// The planner's output tag columns for a node, given each source's tag columns.
@@ -95,6 +96,10 @@ pub struct SelectorRoute {
     /// The scan's table and physical partition keys when the complete route keeps equal
     /// partition keys in one region.
     pub colocation: Option<ColocationRoute>,
+    /// The distinct stored ticks one physical series of the scan can occupy over the occurrence's
+    /// scan hull, when the caller could count them (see [`stored_ticks`]); `None` leaves the
+    /// placement to the other proofs.
+    pub stored_ticks: Option<u64>,
 }
 
 /// The table and physical partition keys a proven complete route routes its rows by.
@@ -102,6 +107,30 @@ pub struct SelectorRoute {
 pub struct ColocationRoute {
     pub table_id: u32,
     pub partition_keys: Arc<[String]>,
+}
+
+/// The distinct stored ticks one physical series of a scan occupies over a selector's scan hull.
+///
+/// `hull` is the hull the scan reads, `(start_ms, end_ms, inclusive_start)`, and `unit` the
+/// precision the time index stores. A cost proxy only: it counts the ticks a non-append physical
+/// key can hold at most one row on, which is neither the rows the scan returns nor a bound on what
+/// the statement publishes.
+///
+/// `None` when the hull does not fit a count, so a caller keeps the plan it already had.
+pub fn stored_ticks(hull: (i64, i64, bool), unit: RawTimeUnit) -> Option<u64> {
+    let (start, end, inclusive) = hull;
+    // The bounds are on the window time `ceil(s)` (`promql::raw_time`), which the scan reads as
+    // the ticks `tick > floor((start - inclusive) / tick)` and `tick <= floor(end / tick)`.
+    let nanos_per_tick: i128 = match unit {
+        RawTimeUnit::Second => 1_000_000_000,
+        RawTimeUnit::Millisecond => 1_000_000,
+        RawTimeUnit::Microsecond => 1_000,
+        RawTimeUnit::Nanosecond => 1,
+    };
+    let ticks = |millis: i64| (i128::from(millis) * 1_000_000).div_euclid(nanos_per_tick);
+    let lowest = ticks(start.checked_sub(i64::from(inclusive))?);
+    let highest = ticks(end);
+    u64::try_from(highest - lowest).ok()
 }
 
 /// A vector match whose matching key determines every routing key of its scans and whose
@@ -295,6 +324,32 @@ fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
     routes
         .get(source)
         .is_some_and(|route| route.keys_survive_metadata_drop)
+}
+
+/// Whether a whole-statement window over one raw input publishes strictly more points than reading
+/// that input raw hands over.
+///
+/// The window publishes one point per output grid position per series; the raw scan hands over the
+/// series' stored ticks, the count [`SelectorRoute::stored_ticks`] states. A tie keeps the
+/// placement, and so does an occurrence without a count: only a strict win moves the window.
+fn raw_input_is_smaller(root: &NativeNode, source: usize, routes: &[SelectorRoute]) -> bool {
+    let NativeExpr::Window { input, .. } = &root.expr else {
+        return false;
+    };
+    if !matches!(input.expr, NativeExpr::Input(_))
+        || !input
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+    {
+        return false;
+    }
+    let Some(ticks) = routes.get(source).and_then(|route| route.stored_ticks) else {
+        return false;
+    };
+    root.output
+        .grid()
+        .is_some_and(|grid| ticks < grid.spec().len)
 }
 
 /// The prefix a node on an evaluated grid starts, with the boundary at its own output grid.
@@ -631,7 +686,13 @@ pub fn regional_placement(
         allow_candidates,
     );
     let root = match placement {
+        // The whole statement is this prefix, so the regions publish its evaluated output. When the
+        // same scan read raw publishes strictly fewer points per series, that hand-over is the
+        // cheaper one: no placement leaves the tree to the caller's raw route.
         Placement::Evaluated(prefix) if prefix.boundary == 0 => {
+            if cuts.is_empty() && raw_input_is_smaller(tree.root(), prefix.source, routes) {
+                return Ok(None);
+            }
             return Ok(Some(RegionalPlacement {
                 frontend: None,
                 cuts,
@@ -2875,6 +2936,47 @@ mod tests {
         assert!(
             matches!(gathered_inner.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
             "a wider output grid keeps the inner cut in a nested placement as well"
+        );
+    }
+
+    #[test]
+    fn stored_ticks_count_the_hull_the_scan_reads() {
+        let span = (1_510_000, 1_600_000, false);
+        // Left-open and right-closed: the hull reads ticks 1511..=1600 of a one-second index.
+        assert_eq!(Some(90), stored_ticks(span, RawTimeUnit::Second));
+        // A tick on the start bound is read only when the hull includes it.
+        assert_eq!(
+            Some(91),
+            stored_ticks((1_510_000, 1_600_000, true), RawTimeUnit::Second)
+        );
+        // A bound between two stored ticks rounds down to the tick it reads.
+        assert_eq!(
+            Some(90),
+            stored_ticks((1_510_500, 1_600_999, false), RawTimeUnit::Second)
+        );
+        // Negative times count from the floor on both sides.
+        assert_eq!(
+            Some(2),
+            stored_ticks((-2_000, 0, false), RawTimeUnit::Second)
+        );
+        assert_eq!(
+            Some(2),
+            stored_ticks((-1_500, 0, false), RawTimeUnit::Second)
+        );
+        // A finer index stores more ticks over the same span.
+        assert_eq!(Some(90_000), stored_ticks(span, RawTimeUnit::Millisecond));
+        assert_eq!(
+            Some(90_000_000),
+            stored_ticks(span, RawTimeUnit::Microsecond)
+        );
+        assert_eq!(
+            Some(90_000_000_000),
+            stored_ticks(span, RawTimeUnit::Nanosecond)
+        );
+        // A hull too wide to count leaves the caller the plan it had.
+        assert_eq!(
+            None,
+            stored_ticks((i64::MIN, i64::MAX, false), RawTimeUnit::Nanosecond)
         );
     }
 }

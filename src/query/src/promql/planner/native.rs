@@ -65,7 +65,7 @@ use promql::native::segment::{
     self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
     build_regional_binary_pair, canonical_boundary_stages, canonical_local_prefix,
     contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
-    region_local_segment, regional_placement, segment_tree, with_row_name_column,
+    region_local_segment, regional_placement, segment_tree, stored_ticks, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
@@ -83,6 +83,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::APPEND_MODE_KEY;
 use table::metadata::TableInfo;
 
 use crate::dist_plan::requires_single_region_route;
@@ -92,9 +93,9 @@ use crate::promql::error::{
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
-    CompiledInputOrigin, InfoInput, bind_evaluated_binary, bind_evaluated_broadcast,
-    compile_selectors_with_grid, compile_statement_with_grid, info_input, statement_grid,
-    subquery_child_grid,
+    CompiledInputOrigin, InfoInput, SelectorRequirement, bind_evaluated_binary,
+    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
+    statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1235,6 +1236,52 @@ impl PromPlanner {
             }
             .fail(),
         }
+    }
+
+    /// The distinct stored ticks one physical series of `scan` can occupy over `requirement`'s
+    /// scan hull, counted on the precision its time index stores.
+    ///
+    /// `None` unless the scan is an ordinary non-append Mito table whose whole primary key the
+    /// selector names as `tags` and whose key columns cannot store `NULL`: that is the table on
+    /// which one stored tick holds at most one row of one series, so the count estimates what
+    /// reading that series raw hands over.
+    fn stored_tick_bound(
+        &self,
+        scan: &LogicalPlan,
+        tags: &[String],
+        requirement: &SelectorRequirement,
+    ) -> Option<u64> {
+        let LogicalPlan::TableScan(table_scan) = scan else {
+            return None;
+        };
+        let table = self.table_from_source(&table_scan.source).ok()?;
+        let info = table.table_info();
+        let meta = &info.meta;
+        if meta.engine != MITO_ENGINE && meta.engine != MITO2_ENGINE {
+            return None;
+        }
+        if meta
+            .options
+            .extra_options
+            .get(APPEND_MODE_KEY)
+            .is_some_and(|value| !matches!(value.parse::<bool>(), Ok(false)))
+        {
+            return None;
+        }
+        let columns = meta.schema.column_schemas();
+        if meta.primary_key_indices.is_empty()
+            || meta.primary_key_indices.iter().any(|index| {
+                columns.get(*index).is_none_or(|column| {
+                    column.is_time_index()
+                        || column.is_nullable()
+                        || !tags.iter().any(|tag| tag == &column.name)
+                })
+            })
+        {
+            return None;
+        }
+        let unit = RawTimeUnit::from(self.scan_time_unit(table_scan).ok()?);
+        stored_ticks(requirement.raw_scan_bounds().ok()?, unit)
     }
 
     /// Offers a statement root to the native route, including a TQL `AS` alias over the expression
@@ -2737,6 +2784,21 @@ impl PromPlanner {
                         ),
                         colocation: if !cross_table && format == FusedOutputFormat::PlainRows {
                             colocation
+                        } else {
+                            None
+                        },
+                        // Counted only for the one shape the raw hand-over is compared on: a
+                        // single bare float field evaluated as rows, whose window is anchored at
+                        // one stored time so the scan hull does not move with the grid.
+                        stored_ticks: if matches!(format, FusedOutputFormat::PlainRows)
+                            && single_bare_scan
+                            && statement_kind == Some(FieldKind::Float)
+                            && !*split
+                            && input.schema.fields.len() == 1
+                            && let CompiledInputOrigin::Selector { requirement, .. } = &input.origin
+                            && requirement.at_ms.is_some()
+                        {
+                            self.stored_tick_bound(scan, tags, requirement)
                         } else {
                             None
                         },
