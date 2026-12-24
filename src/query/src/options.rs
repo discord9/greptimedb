@@ -65,8 +65,9 @@ pub const QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN: &str =
 ///
 /// The value is a positive decimal integer. An absent key keeps the existing unbounded input
 /// concurrency; a malformed value fails the query. The option applies only to a direct single-output
-/// evaluated CompleteDisjoint router over a single-input evaluated fused node whose leaf is a direct
-/// Narthex prepared per-series scan through cooperative wrappers.
+/// router over a single-input fused node whose leaf is a direct Narthex prepared per-series scan
+/// through cooperative wrappers: an evaluated `CompleteDisjoint` shape, or a `Partial` aggregate-state
+/// shape under `MergeInputs` routing.
 pub const NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY: &str = "narthex_series_input_concurrency";
 
 pub const FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY: &str = "memtable_only";

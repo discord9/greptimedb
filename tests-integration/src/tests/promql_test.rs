@@ -16550,6 +16550,140 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
     );
 }
 
+/// A grouped `sum` over a range function on one Narthex per-series scan: four series spread over
+/// four scan partitions put two contributions of each job group under the DN's single-output
+/// aggregate-state router, which keeps its `MergeInputs` contract while the opt-in cap throttles
+/// the independent scan readers.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_narthex_partial_state_input_cap_reaches_dn_router() {
+    common_telemetry::init_default_ut_logging();
+    const PHYSICAL: &str = "native_narthex_state_phy";
+    const TABLE: &str = "native_narthex_state";
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_narthex_state_cap",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
+             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
+             'sst_format' = 'narthex'); \
+             CREATE TABLE {TABLE} (job STRING, instance STRING, ts TIMESTAMP(3) TIME INDEX, \
+             val DOUBLE, PRIMARY KEY (job, instance)) ENGINE=metric \
+             WITH ('on_physical_table' = '{PHYSICAL}'); \
+             INSERT INTO {TABLE} (job, instance, ts, val) VALUES \
+             ('api', 'a', 60000, 10), ('api', 'a', 120000, 30), \
+             ('api', 'b', 60000, 20), ('api', 'b', 120000, 60), \
+             ('web', 'c', 60000, 1), ('web', 'c', 120000, 2), \
+             ('web', 'd', 60000, 3), ('web', 'd', 120000, 4); \
+             ADMIN FLUSH_TABLE('{PHYSICAL}');"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    let sql = format!("TQL EVAL (120, 120, '1m') sum by (job) (sum_over_time({TABLE}[2m]))");
+    let limit = std::num::NonZeroUsize::new(1).unwrap();
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    ctx.set_extension(
+        NARTHEX_SERIES_INPUT_CONCURRENCY_EXTENSION_KEY,
+        limit.to_string(),
+    );
+    observer.clear();
+    let output = instance
+        .do_query(&sql, Arc::new(ctx))
+        .await
+        .remove(0)
+        .expect("the capped grouped native query runs");
+    let (_, rows) = native_labelled_rows(output).await;
+    let job = |name: &str| BTreeMap::from([("job".to_string(), name.to_string())]);
+    assert_eq!(
+        vec![(120_000, job("api"), 120.0), (120_000, job("web"), 10.0)],
+        rows,
+        "the frontend Final folds both partitions' partial sums per group"
+    );
+    let frontend = observer.root_plan();
+    let frontend_trees = fused_nodes_in_root(&frontend)
+        .iter()
+        .map(fused_node_tree)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        frontend_trees.contains("Aggregate: sum by [job] final")
+            && frontend_trees.contains("Input: aggregate state"),
+        "the frontend keeps the Final aggregate over aggregate state: {frontend_trees}"
+    );
+    let merge_scan = native_plan_nodes(&frontend)
+        .into_iter()
+        .find(|node| node.downcast_ref::<MergeScanExec>().is_some())
+        .expect("the frontend reads partial state through a merge scan");
+    let declaration = SeriesFrameDeclaration::parse(merge_scan.schema().as_ref())
+        .expect("the merge scan carries a series frame");
+    assert_eq!(
+        declaration.content(),
+        FrameContent::AggregateState,
+        "the DN exports its Partial aggregate state"
+    );
+
+    let mut routers = Vec::new();
+    for plan in observer.region_plans() {
+        routers.extend(find_plan_nodes_over(
+            &plan,
+            "SeriesRepartitionExec",
+            "FusedSeriesExec",
+        ));
+    }
+    let router = routers
+        .into_iter()
+        .find(|node| {
+            node.downcast_ref::<promql::extension_plan::SeriesRepartitionExec>()
+                .is_some_and(|router| router.effective_input_concurrency() == Some(limit))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no DN aggregate-state router carries the effective cap:\n{}",
+                observer
+                    .region_plans()
+                    .iter()
+                    .map(display_plan_tree)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+    let router = router
+        .downcast_ref::<promql::extension_plan::SeriesRepartitionExec>()
+        .expect("the capped router is a series router");
+    assert_eq!(
+        promql::extension_plan::IdentityCompletion::MergeInputs,
+        router.identity_completion(),
+        "state contributions keep the ordinary merging router"
+    );
+    assert_eq!(
+        &promql::extension_plan::SeriesRouting::CanonicalLabels,
+        router.routing_policy(),
+        "state routing keeps canonical label routing"
+    );
+    assert_eq!(1, router.outputs(), "the DN emits one state stream");
+    assert!(
+        router.children()[0].output_partitioning().partition_count() > 1,
+        "the capped router keeps its multiple scan partitions"
+    );
+    let declaration = SeriesFrameDeclaration::parse(router.children()[0].schema().as_ref())
+        .expect("the router child is a state frame");
+    assert_eq!(FrameContent::AggregateState, declaration.content());
+    let child_tree = fused_node_tree(&router.children()[0]);
+    assert!(
+        child_tree.contains(" partial") && !child_tree.contains(" final"),
+        "the capped DN fused node is the Partial producer:\n{child_tree}"
+    );
+
+    let (_, legacy) = native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(legacy, rows, "the existing plan answers the same groups");
+}
+
 /// Read the second write from memory with and without a preceding indexed SST.
 #[rstest]
 #[case::memtable(false)]

@@ -2429,22 +2429,41 @@ fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
 }
 
 impl FusedSeriesExec {
+    fn has_direct_narthex_prepared_scan_leaf(&self) -> bool {
+        self.inputs.len() == 1
+            && self.series_schemas.len() == 1
+            && self.format == FusedOutputFormat::SeriesFrame
+            && self.tree.root().inputs().len() == 1
+            && crate::extension_plan::raw_series_source::series_scan(self.inputs[0].0.as_ref())
+                .is_some_and(SeriesScanExec::is_narthex_prepared_scan)
+    }
+
     /// Returns whether this node is one evaluated single-input tree reading one direct Narthex
     /// prepared per-series scan through cooperative wrappers.
     ///
     /// A second input, nested fused node, raw source, aggregate-state output or legacy scan
     /// distributor is refused.
     pub(crate) fn has_direct_narthex_prepared_scan_input(&self) -> bool {
-        self.inputs.len() == 1
-            && self.series_schemas.len() == 1
-            && self.format == FusedOutputFormat::SeriesFrame
+        self.has_direct_narthex_prepared_scan_leaf()
             && matches!(
                 &self.tree.root().output,
                 NativeType::Samples(schema) if schema.eval_grid.is_some()
             )
-            && self.tree.root().inputs().len() == 1
-            && crate::extension_plan::raw_series_source::series_scan(self.inputs[0].0.as_ref())
-                .is_some_and(SeriesScanExec::is_narthex_prepared_scan)
+    }
+
+    /// Returns whether this node is the `Partial` aggregate stage over one direct Narthex prepared
+    /// per-series scan through cooperative wrappers.
+    ///
+    /// A `Final` aggregate, a second input, nested fused node, raw source or legacy scan
+    /// distributor is refused.
+    pub(crate) fn has_direct_narthex_prepared_partial_state_input(&self) -> bool {
+        self.has_direct_narthex_prepared_scan_leaf()
+            && self.source_kinds == [FusedInputKind::Raw]
+            && matches!(&self.tree.root().output, NativeType::AggregateState(_))
+            && matches!(
+                &self.tree.root().expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial
+            )
     }
 
     /// Returns whether each output series identity is confined to one input partition.

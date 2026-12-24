@@ -88,20 +88,21 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
             || plan
                 .downcast_ref::<FusedSeriesExec>()
                 .is_some_and(|fused| fused.has_partition_disjoint_identities());
-        if completion {
-            let input_concurrency = config
-                .extensions
-                .get::<NativePromqlExtension>()
-                .and_then(|extension| extension.input_concurrency);
-            let router = SeriesRepartitionExec::try_new_complete_disjoint(plan, 1)?;
-            let router = match input_concurrency {
-                Some(limit) => router.with_input_concurrency(limit),
-                None => router,
-            };
-            Ok(Arc::new(router))
+        let input_concurrency = config
+            .extensions
+            .get::<NativePromqlExtension>()
+            .and_then(|extension| extension.input_concurrency);
+        let router = if completion {
+            SeriesRepartitionExec::try_new_complete_disjoint(plan, 1)?
         } else {
-            Ok(Arc::new(SeriesRepartitionExec::try_new(plan, 1)?))
-        }
+            SeriesRepartitionExec::try_new(plan, 1)?
+        };
+        // The router qualifies the cap against its input shape; other MergeInputs roots ignore it.
+        let router = match input_concurrency {
+            Some(limit) => router.with_input_concurrency(limit),
+            None => router,
+        };
+        Ok(Arc::new(router))
     }
 
     fn name(&self) -> &str {
@@ -132,14 +133,17 @@ mod tests {
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaRef};
     use datatypes::series::SeriesOrdering;
+    use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
     use datatypes::series::frame::raw_series_frame_schema;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use datatypes::series::time::{EvalGrid, GridSpec};
     use promql::extension_plan::{
-        FusedOutputFormat, FusedSeries, FusedSeriesBinding, RawSeriesSource, SeriesRouting,
+        FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, RawSeriesSource,
+        SeriesRouting,
     };
     use promql::native::plan::{
-        BoundInput, BoundInstant, BoundWindow, InstantValue, NativeExpr, NativeNode, NativeTree,
+        AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput,
+        BoundInstant, BoundWindow, Grouping, InstantValue, NativeExpr, NativeNode, NativeTree,
         NativeType,
     };
     use promql::range_eval::{RangeFunction, RangeWindow};
@@ -509,6 +513,88 @@ mod tests {
             .expect("the fused node is physical")
     }
 
+    /// A fused root running the `Partial` half of `sum by (host)(sum_over_time(cpu[5m]))` over
+    /// `input`.
+    fn fused_partial_state_root_over(
+        input: Arc<dyn ExecutionPlan>,
+        labels: RawLabelSource,
+    ) -> Arc<dyn ExecutionPlan> {
+        let grid = Arc::new(
+            EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).expect("the grid is valid"))
+                .expect("the grid is materialized"),
+        );
+        let raw = NativeType::Samples(series_schema());
+        let evaluated = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: series_schema().fields.clone(),
+            eval_grid: Some(Arc::clone(&grid)),
+        }));
+        let group = Grouping::By(Arc::from(["host".into()]));
+        let state = Arc::new(AggregateStateSchema {
+            group: group.clone(),
+            kind: AggregateStateKind::Sum,
+            components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
+            accumulators: series_schema().fields.clone(),
+            grid: Arc::clone(&grid),
+        });
+        let tree = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Aggregate {
+                input: Box::new(NativeNode {
+                    expr: NativeExpr::Window {
+                        input: Box::new(NativeNode {
+                            expr: NativeExpr::Input(BoundInput {
+                                source_index: 0,
+                                output: raw.clone(),
+                                ordering: SeriesOrdering::Contiguous,
+                                time_unit: Default::default(),
+                            }),
+                            output: raw,
+                        }),
+                        op: BoundWindow {
+                            function: RangeFunction::SumOverTime,
+                            window: RangeWindow {
+                                range_ms: 5_000,
+                                offset_ms: 0,
+                                anchor_ms: None,
+                                modifier: None,
+                            },
+                            input_grid: None,
+                            output_grid: Arc::clone(&grid),
+                        },
+                    },
+                    output: evaluated,
+                }),
+                op: BoundAggregate {
+                    kind: AggregateKind::Sum,
+                    group,
+                    stage: AggregateStage::Partial,
+                    field_kind: FieldKind::Float,
+                },
+            },
+            output: NativeType::AggregateState(state),
+        })
+        .expect("the tree is legal");
+        let fused = FusedSeries::try_new_state_export(
+            Arc::from("sum by (host) (sum_over_time(cpu[5m]))"),
+            tree,
+            FusedSeriesBinding {
+                grid,
+                metric_name: Some(Arc::from("cpu")),
+                time_index: "time".to_string(),
+                tags: vec!["host".to_string()],
+            },
+            vec![LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(
+                    DFSchema::try_from(raw_frame_schema()).expect("the frame is a legal schema"),
+                ),
+            })],
+        )
+        .expect("the partial fused node is planned");
+        fused
+            .to_execution_plan(vec![(input, labels, SeriesOrdering::Contiguous)])
+            .expect("the partial fused node is physical")
+    }
+
     /// A fused root running one sample selection over one per-series scan.
     fn fused_root(partitions: usize) -> Arc<dyn ExecutionPlan> {
         fused_root_over(series_scan(partitions), per_series_labels())
@@ -744,6 +830,114 @@ mod tests {
         assert_eq!(
             None,
             capped_at_width
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency()
+        );
+    }
+
+    #[test]
+    fn narthex_input_cap_is_effective_only_for_the_direct_narthex_partial_state_shape() {
+        let limit = std::num::NonZeroUsize::new(1).unwrap();
+        let optimize = |root: Arc<dyn ExecutionPlan>, cap: Option<std::num::NonZeroUsize>| {
+            let mut config = ConfigOptions::default();
+            if let Some(cap) = cap {
+                config.extensions.insert(NativePromqlExtension {
+                    requested: true,
+                    input_concurrency: Some(cap),
+                });
+            }
+            SeriesFrameOutput.optimize(root, &config).unwrap()
+        };
+        let partial_over = |scan: Arc<dyn ExecutionPlan>| {
+            let labels = scan
+                .downcast_ref::<SeriesScanExec>()
+                .expect("the fixture is a series scan")
+                .label_source()
+                .clone();
+            fused_partial_state_root_over(scan, labels)
+        };
+        let narthex = optimize(partial_over(narthex_series_scan(4)), Some(limit));
+        let router = narthex
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("the root is routed");
+        assert_eq!(
+            promql::extension_plan::IdentityCompletion::MergeInputs,
+            router.identity_completion()
+        );
+        assert_eq!(
+            Some(limit),
+            router.effective_input_concurrency(),
+            "the direct partial-state Narthex shape accepts the cap below its partition count"
+        );
+        assert_eq!(
+            FrameContent::AggregateState,
+            SeriesFrameDeclaration::parse(router.schema().as_ref())
+                .expect("the router keeps the state frame")
+                .content()
+        );
+        let legacy = optimize(partial_over(series_scan(4)), Some(limit));
+        assert_eq!(
+            None,
+            legacy
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency(),
+            "a legacy per-series distributor is not throttled independently"
+        );
+        let wrapped = optimize(
+            fused_partial_state_root_over(
+                raw_source_root(narthex_series_scan(4)),
+                RawLabelSource::Explicit,
+            ),
+            Some(limit),
+        );
+        assert_eq!(
+            None,
+            wrapped
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency(),
+            "a raw source wrapper between the fused node and the scan is not direct"
+        );
+        let repartitioned: Arc<dyn ExecutionPlan> =
+            Arc::new(SeriesRepartitionExec::try_new(narthex_series_scan(4), 2).unwrap());
+        let nested = optimize(
+            fused_partial_state_root_over(repartitioned, RawLabelSource::Explicit),
+            Some(limit),
+        );
+        assert_eq!(
+            None,
+            nested
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency(),
+            "a repartitioned input is not a direct scan"
+        );
+        let raw = optimize(raw_plan(2), Some(limit));
+        assert_eq!(
+            None,
+            raw.downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency(),
+            "a raw frame root is not a state frame"
+        );
+        let capped_at_width = optimize(
+            partial_over(narthex_series_scan(2)),
+            Some(std::num::NonZeroUsize::new(2).unwrap()),
+        );
+        assert_eq!(
+            None,
+            capped_at_width
+                .downcast_ref::<SeriesRepartitionExec>()
+                .expect("the root is routed")
+                .effective_input_concurrency(),
+            "a cap at the partition count leaves execution eager"
+        );
+        let unset = optimize(partial_over(narthex_series_scan(4)), None);
+        assert_eq!(
+            None,
+            unset
                 .downcast_ref::<SeriesRepartitionExec>()
                 .expect("the root is routed")
                 .effective_input_concurrency()

@@ -498,7 +498,7 @@ pub struct SeriesRepartitionExec {
     state: Option<Arc<AggregateStateSchema>>,
     ordering: SeriesOrdering,
     /// Explicit cap on independent Narthex prepared scan readers when this node is the direct
-    /// evaluated single-output disjoint router over that shape.
+    /// single-output router over that shape.
     input_concurrency: Option<NonZeroUsize>,
     /// Started by the first `execute` call, since the output partitions share one read of the child.
     shared: Mutex<Option<Arc<SharedExecution>>>,
@@ -568,9 +568,10 @@ impl SeriesRepartitionExec {
 
     /// Caps concurrent independent Narthex prepared scan readers.
     ///
-    /// The cap is honored only by a direct single-output evaluated CompleteDisjoint router over a
-    /// single-input evaluated fused node whose leaf is a direct Narthex prepared per-series scan
-    /// through cooperative wrappers. Any other shape keeps its existing input execution.
+    /// The cap is honored only by a direct single-output router over a single-input fused node whose
+    /// leaf is a direct Narthex prepared per-series scan through cooperative wrappers: an evaluated
+    /// CompleteDisjoint shape, or a Partial aggregate-state shape routed by MergeInputs. Any other
+    /// shape keeps its existing input execution.
     pub fn with_input_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.input_concurrency = Some(concurrency);
         self
@@ -759,23 +760,29 @@ impl SeriesRepartitionExec {
 
     /// The cap this node will enforce, qualified against the actual child and partition layout.
     ///
-    /// `None` when no cap was configured, the node is not the direct evaluated single-output
-    /// `CompleteDisjoint` shape over a Narthex prepared fused scan, or the cap covers every partition
-    /// and would leave execution eager.
+    /// `None` when no cap was configured, the node is not the direct single-output shape over a
+    /// Narthex prepared fused scan, or the cap covers every partition and would leave execution
+    /// eager. An evaluated shape is honored only under `CompleteDisjoint`; an aggregate-state shape
+    /// is honored only on a `Partial` fused scan routed by `MergeInputs`.
     pub fn effective_input_concurrency(&self) -> Option<NonZeroUsize> {
         let limit = self.input_concurrency?;
         let partitions = self.input.properties().partitioning.partition_count();
-        if limit.get() >= partitions
-            || self.identity_completion != IdentityCompletion::CompleteDisjoint
-            || self.outputs() != 1
-            || self.content != FrameContent::Evaluated
-        {
+        if limit.get() >= partitions || self.outputs() != 1 {
             return None;
         }
-        self.input
-            .downcast_ref::<FusedSeriesExec>()
-            .is_some_and(FusedSeriesExec::has_direct_narthex_prepared_scan_input)
-            .then_some(limit)
+        let fused = self.input.downcast_ref::<FusedSeriesExec>()?;
+        let qualified = match self.content {
+            FrameContent::Evaluated => {
+                self.identity_completion == IdentityCompletion::CompleteDisjoint
+                    && fused.has_direct_narthex_prepared_scan_input()
+            }
+            FrameContent::AggregateState => {
+                self.identity_completion == IdentityCompletion::MergeInputs
+                    && fused.has_direct_narthex_prepared_partial_state_input()
+            }
+            FrameContent::Raw => false,
+        };
+        qualified.then_some(limit)
     }
 
     /// The queue of `partition` and the lease on this read that reading it takes.
@@ -910,6 +917,9 @@ impl DisplayAs for SeriesRepartitionExec {
             self.outputs(),
             self.input.properties().partitioning.partition_count()
         )?;
+        if let Some(limit) = self.effective_input_concurrency() {
+            write!(f, ", effective_input_concurrency={limit}")?;
+        }
         if self.routing_policy == SeriesRouting::RawLabelSet {
             write!(f, ", identity=label_set")?;
         }
