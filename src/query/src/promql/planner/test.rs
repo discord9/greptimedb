@@ -23338,12 +23338,12 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
     }
 }
 
-/// The distributed frontend of one ordinary non-append Mito table `some_metric` (one string key,
-/// one float field) with a single region that owns every series, and a time index that stores whole
-/// seconds so a stored tick is a countable unit.
+/// One ordinary non-append Mito table `some_metric` (one string key, one float field, a one-second
+/// time index) behind a distributed frontend. A `proven` route puts its one region on the table, so
+/// the whole-series route can be proven; without it the route is unknown.
 async fn dist_plain_metric_state(
-    partition_key_indices: Vec<usize>,
     append_mode: bool,
+    proven: bool,
 ) -> (DfTableSourceProvider, QueryEngineState) {
     let catalog_list = MemoryCatalogManager::with_default_setup();
     let columns = vec![
@@ -23364,7 +23364,6 @@ async fn dist_plain_metric_state(
             true,
         ),
     ];
-    let schema = Arc::new(Schema::new(columns));
     let mut options = table::requests::TableOptions::default();
     if append_mode {
         options.extra_options.insert(
@@ -23373,10 +23372,9 @@ async fn dist_plain_metric_state(
         );
     }
     let table_meta = TableMetaBuilder::empty()
-        .schema(schema)
+        .schema(Arc::new(Schema::new(columns)))
         .primary_key_indices(vec![0])
         .value_indices(vec![2])
-        .partition_key_indices(partition_key_indices)
         .engine(MITO_ENGINE.to_string())
         .options(options)
         .next_column_id(1024)
@@ -23399,7 +23397,11 @@ async fn dist_plain_metric_state(
             })
             .is_ok()
     );
-    let state = dist_query_engine_state_with_single_region(catalog_list.clone(), table_info).await;
+    let state = if proven {
+        dist_query_engine_state_with_single_region(catalog_list.clone(), table_info).await
+    } else {
+        build_dist_query_engine_state()
+    };
     let provider = DfTableSourceProvider::new(
         catalog_list,
         false,
@@ -23412,18 +23414,17 @@ async fn dist_plain_metric_state(
 
 /// `expr` over a grid of `points` one-second steps from the epoch.
 fn window_cost_stmt(expr: &str, points: u64) -> EvalStmt {
-    let step = Duration::from_secs(1);
     EvalStmt {
         expr: parser::parse(expr).unwrap(),
         start: UNIX_EPOCH,
-        end: UNIX_EPOCH + step * (points.saturating_sub(1) as u32),
-        interval: step,
+        end: UNIX_EPOCH + Duration::from_secs(points.saturating_sub(1)),
+        interval: Duration::from_secs(1),
         lookback_delta: Duration::from_secs(1),
     }
 }
 
-/// Whether the fused node at `plan`'s root reads raw frames, which only the frontend can evaluate
-/// on; `Some(false)` when it reads a region's evaluated frames instead, `None` for any other plan.
+/// Whether the fused node at `plan`'s root reads raw frames: `Some(true)` when the frontend
+/// evaluates them, `Some(false)` when it reads a region's evaluated frames.
 fn frontend_reads_raw_frames(plan: &LogicalPlan) -> Option<bool> {
     let [child] = find_fused_series(plan)?.children() else {
         return None;
@@ -23456,15 +23457,14 @@ fn holds_a_window(plan: &LogicalPlan) -> bool {
     own || plan.inputs().into_iter().any(holds_a_window)
 }
 
-/// A root window over one proven whole-series scan is handed over by cost: `rate(some_metric[90s] @
-/// 1600)` reads ticks 1511..=1600 of a one-second time index, so the regions keep evaluating while
-/// the window publishes no more than 90 points per series, and the frontend reads the 90 stored
-/// samples instead once the grid is longer.
+/// `rate(some_metric[90s] @ 1600)` reads ticks 1511..=1600 of a one-second time index: 90 stored
+/// ticks per series, whatever the grid. The placement is kept while its output grid is not longer
+/// than that count, and the frontend reads the raw frames instead once it is.
 #[tokio::test]
 async fn native_window_cost_switches_the_hand_over_on_the_stored_ticks() {
     let query = "rate(some_metric[90s] @ 1600)";
     for (points, raw) in [(1u64, false), (90, false), (101, true)] {
-        let (provider, state) = dist_plain_metric_state(vec![], false).await;
+        let (provider, state) = dist_plain_metric_state(false, true).await;
         let plan = PromPlanner::stmt_to_plan_with_annotations(
             provider,
             &window_cost_stmt(query, points),
@@ -23487,8 +23487,8 @@ async fn native_window_cost_switches_the_hand_over_on_the_stored_ticks() {
             frontend_reads_raw_frames(&plan),
             "`{query}` on {points} points: {display}"
         );
-        // The analyzer is where a region gets its half of the plan, so it is also where a hand-over
-        // the cost did not choose would come back as a regional cut.
+        // The analyzer hands the regions their half; a hand-over the cost did not choose would
+        // come back there as a regional window.
         let analyzed = datafusion_optimizer::analyzer::AnalyzerRule::analyze(
             &crate::dist_plan::DistPlannerAnalyzer::default(),
             plan,
@@ -23514,33 +23514,42 @@ async fn native_window_cost_switches_the_hand_over_on_the_stored_ticks() {
     }
 }
 
-/// The cost hand-over is the anchored, single-field window over an ordinary non-append key. A hull
-/// that grows with its own grid, an append-mode key that stores repeated ticks, and a partition key
-/// that can split one series across regions all keep the region-evaluated plan, whatever the counts
-/// on their own would say.
+/// Only a bare `rate` on the anchored, single-field, non-append key is compared. Another function,
+/// a hull that grows with its grid, an append-mode key, and an unknown route all keep the plan they
+/// had; the last of them reads raw either way.
 #[tokio::test]
-async fn native_window_cost_leaves_other_shapes_on_the_region() {
-    for (case, partition_keys, append_mode, query) in [
+async fn native_window_cost_leaves_other_shapes_alone() {
+    for (case, append_mode, proven, query, raw) in [
         (
-            "a window without a fixed `@` reads a hull that grows with its grid",
-            Vec::new(),
+            "`avg_over_time` is not `rate`",
             false,
-            "rate(some_metric[90s])",
+            true,
+            "avg_over_time(some_metric[90s] @ 1600)",
+            false,
         ),
         (
-            "an append-mode key stores repeated ticks",
-            Vec::new(),
+            "a hull that grows with its grid",
+            false,
+            true,
+            "rate(some_metric[90s])",
+            false,
+        ),
+        (
+            "an append-mode key",
+            true,
             true,
             "rate(some_metric[90s] @ 1600)",
+            false,
         ),
         (
-            "a partition key that is not a tag can split one series",
-            vec![1],
+            "an unknown route",
+            false,
             false,
             "rate(some_metric[90s] @ 1600)",
+            true,
         ),
     ] {
-        let (provider, state) = dist_plain_metric_state(partition_keys.clone(), append_mode).await;
+        let (provider, state) = dist_plain_metric_state(append_mode, proven).await;
         let plan = PromPlanner::stmt_to_plan_with_annotations(
             provider,
             &window_cost_stmt(query, 101),
@@ -23551,9 +23560,9 @@ async fn native_window_cost_leaves_other_shapes_on_the_region() {
         .await
         .unwrap_or_else(|error| panic!("{case}: `{query}` plans natively: {error}"));
         assert_eq!(
-            Some(false),
+            Some(raw),
             frontend_reads_raw_frames(&plan),
-            "{case}: {partition_keys:?}: {}",
+            "{case}: {}",
             plan.display_indent()
         );
     }

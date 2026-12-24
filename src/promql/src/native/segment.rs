@@ -47,6 +47,7 @@ use crate::native::plan::{
     fused_output_tags, map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
     samples_side,
 };
+use crate::range_eval::RangeFunction;
 use crate::raw_time::RawTimeUnit;
 use crate::vector_match::MatchingLabels;
 
@@ -96,9 +97,8 @@ pub struct SelectorRoute {
     /// The scan's table and physical partition keys when the complete route keeps equal
     /// partition keys in one region.
     pub colocation: Option<ColocationRoute>,
-    /// The distinct stored ticks one physical series of the scan can occupy over the occurrence's
-    /// scan hull, when the caller could count them (see [`stored_ticks`]); `None` leaves the
-    /// placement to the other proofs.
+    /// The distinct stored ticks one physical series can occupy over the occurrence's scan hull,
+    /// when the caller could count them (see [`stored_ticks`]).
     pub stored_ticks: Option<u64>,
 }
 
@@ -109,12 +109,11 @@ pub struct ColocationRoute {
     pub partition_keys: Arc<[String]>,
 }
 
-/// The distinct stored ticks one physical series of a scan occupies over a selector's scan hull.
+/// The distinct stored ticks one physical series can occupy over a selector's scan hull.
 ///
 /// `hull` is the hull the scan reads, `(start_ms, end_ms, inclusive_start)`, and `unit` the
-/// precision the time index stores. A cost proxy only: it counts the ticks a non-append physical
-/// key can hold at most one row on, which is neither the rows the scan returns nor a bound on what
-/// the statement publishes.
+/// precision the time index stores. A cost proxy: the ticks a non-append physical key holds at most
+/// one row on, which is neither the rows a scan returns nor a bound on what a statement publishes.
 ///
 /// `None` when the hull does not fit a count, so a caller keeps the plan it already had.
 pub fn stored_ticks(hull: (i64, i64, bool), unit: RawTimeUnit) -> Option<u64> {
@@ -326,17 +325,19 @@ fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
         .is_some_and(|route| route.keys_survive_metadata_drop)
 }
 
-/// Whether a whole-statement window over one raw input publishes strictly more points than reading
-/// that input raw hands over.
+/// Whether the proxy count of a whole-statement bare `rate` over one raw input is smaller than its
+/// output grid.
 ///
-/// The window publishes one point per output grid position per series; the raw scan hands over the
-/// series' stored ticks, the count [`SelectorRoute::stored_ticks`] states. A tie keeps the
-/// placement, and so does an occurrence without a count: only a strict win moves the window.
-fn raw_input_is_smaller(root: &NativeNode, source: usize, routes: &[SelectorRoute]) -> bool {
-    let NativeExpr::Window { input, .. } = &root.expr else {
+/// The count is the occurrence's [`SelectorRoute::stored_ticks`]; the grid is the one the window
+/// publishes on. Only a count strictly smaller than the grid moves the window, and only a bare
+/// `rate` asks: any other function keeps the placement its own proofs gave it.
+fn raw_ticks_are_fewer(root: &NativeNode, source: usize, routes: &[SelectorRoute]) -> bool {
+    let NativeExpr::Window { input, op } = &root.expr else {
         return false;
     };
-    if !matches!(input.expr, NativeExpr::Input(_))
+    if !matches!(op.function, RangeFunction::Rate)
+        || op.window.modifier.is_some()
+        || !matches!(input.expr, NativeExpr::Input(_))
         || !input
             .output
             .samples()
@@ -686,11 +687,10 @@ pub fn regional_placement(
         allow_candidates,
     );
     let root = match placement {
-        // The whole statement is this prefix, so the regions publish its evaluated output. When the
-        // same scan read raw publishes strictly fewer points per series, that hand-over is the
-        // cheaper one: no placement leaves the tree to the caller's raw route.
+        // The whole statement is this prefix, so the regions publish its evaluated output. A bare
+        // `rate` whose cost proxy is smaller read raw leaves the tree to the caller's raw route.
         Placement::Evaluated(prefix) if prefix.boundary == 0 => {
-            if cuts.is_empty() && raw_input_is_smaller(tree.root(), prefix.source, routes) {
+            if cuts.is_empty() && raw_ticks_are_fewer(tree.root(), prefix.source, routes) {
                 return Ok(None);
             }
             return Ok(Some(RegionalPlacement {
@@ -2073,6 +2073,7 @@ mod tests {
             whole_series: true,
             keys_survive_metadata_drop: true,
             colocation: None,
+            stored_ticks: None,
         }
     }
 
@@ -2534,6 +2535,7 @@ mod tests {
             whole_series: true,
             keys_survive_metadata_drop: false,
             colocation: None,
+            stored_ticks: None,
         }];
         let window_tree = |function| {
             NativeTree::try_new(subquery_window(
@@ -2857,6 +2859,7 @@ mod tests {
                 whole_series: false,
                 keys_survive_metadata_drop: true,
                 colocation: None,
+                stored_ticks: None,
             }],
             &[],
             true,

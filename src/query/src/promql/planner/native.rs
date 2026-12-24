@@ -1241,10 +1241,10 @@ impl PromPlanner {
     /// The distinct stored ticks one physical series of `scan` can occupy over `requirement`'s
     /// scan hull, counted on the precision its time index stores.
     ///
-    /// `None` unless the scan is an ordinary non-append Mito table whose whole primary key the
-    /// selector names as `tags` and whose key columns cannot store `NULL`: that is the table on
-    /// which one stored tick holds at most one row of one series, so the count estimates what
-    /// reading that series raw hands over.
+    /// The cost proxy a placement compares against its output grid. `None` unless the scan is an
+    /// ordinary non-append Mito table whose whole primary key the selector names as `tags` and
+    /// whose key columns cannot store `NULL`: one stored tick of such a key holds at most one row
+    /// of one series.
     fn stored_tick_bound(
         &self,
         scan: &LogicalPlan,
@@ -2787,9 +2787,9 @@ impl PromPlanner {
                         } else {
                             None
                         },
-                        // Counted only for the one shape the raw hand-over is compared on: a
-                        // single bare float field evaluated as rows, whose window is anchored at
-                        // one stored time so the scan hull does not move with the grid.
+                        // Counted only for the shape a placement compares: a single bare float
+                        // field evaluated as rows, whose window is anchored at one stored time so
+                        // the scan hull does not move with the grid.
                         stored_ticks: if matches!(format, FusedOutputFormat::PlainRows)
                             && single_bare_scan
                             && statement_kind == Some(FieldKind::Float)
