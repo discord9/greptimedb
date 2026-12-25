@@ -9,6 +9,40 @@ automatic write, flush, SST, and query path. They do not replace controlled
 encoding experiments that explicitly compare `plain`/dictionary,
 `no_dictionary`, BYTE_STREAM_SPLIT, or Auto policies.
 
+## Local Prometheus labels perf case
+
+`tests/perf/prometheus_labels.py` is a standalone local HTTP case for the
+Prometheus labels API over many logical metric tables sharing one Narthex
+physical table. It does not use the query-regression harness and does not drop
+objects. Every run needs its own freshly started GreptimeDB instance with an
+empty isolated database (`public`) and the default metric-engine Prometheus
+store enabled; do not reuse an instance between runs.
+
+```bash
+# Fast smoke: start a fresh GreptimeDB instance for this run first.
+python3 tests/perf/prometheus_labels.py --url http://127.0.0.1:4000 --smoke
+```
+
+```bash
+# Full default: start a separate fresh GreptimeDB instance for this run first.
+# 1024 metrics, 300k unique series, 120k distinct pods, 20 repetitions.
+python3 tests/perf/prometheus_labels.py --url http://127.0.0.1:4000
+```
+
+It writes deterministic Kubernetes-like skewed data through
+`/v1/prometheus/write?physical_table=...&experimental_narthex=true` in batches,
+flushes the physical table, and verifies `SHOW CREATE TABLE` reports Narthex.
+It then exercises `/v1/prometheus/api/v1/labels` and
+`/v1/prometheus/api/v1/label/{__name__,pod,namespace}/values` (including
+no-`match[]`, wide `__name__` regex, equality matchers, and a narrow single
+metric). Every response is checked for an exact sorted distinct set against the
+generator, not just a row count. The JSON report records the first request and
+repeated p50/p95 latency measured through the full response body before
+validation, response sizes, ingest/flush timings, and uniqueness checks. Use
+`--concurrency` for modest concurrent repeated refreshes. After the timed
+requests, the script verifies `SELECT count(*) FROM <physical_table>` equals the
+generated series count; all generated samples share one timestamp.
+
 ## Phase 1: direct readable SST fixtures
 
 Phase 1 should generate data by writing readable Mito SST files and matching
