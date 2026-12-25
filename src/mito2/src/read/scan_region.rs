@@ -1502,9 +1502,16 @@ impl ScanInputBuilder {
             columns.clear();
             let is_time_only = match expr_to_columns(expr, &mut columns) {
                 Ok(()) if !columns.is_empty() => {
-                    has_tag_filter |= columns
-                        .iter()
-                        .any(|col| tag_names.contains(col.name.as_str()));
+                    // A JOIN can add a bare `IS NOT NULL` check even when it excludes no
+                    // series, so it must not admit range results on its own.
+                    let bare_not_null = matches!(
+                        expr,
+                        Expr::IsNotNull(inner) if matches!(inner.as_ref(), Expr::Column(_))
+                    );
+                    has_tag_filter |= !bare_not_null
+                        && columns
+                            .iter()
+                            .any(|col| tag_names.contains(col.name.as_str()));
                     columns.iter().all(|col| col.name == time_index_name)
                 }
                 _ => false,
@@ -3715,13 +3722,36 @@ mod tests {
     async fn test_build_scan_fingerprint_requires_tag_filter() {
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
         let input = new_scan_input(
-            metadata,
+            metadata.clone(),
             vec![col("ts").gt_eq(lit(1000)), col("v0").gt(lit(1))],
         )
         .await
         .build();
 
         assert!(input.scan_fingerprint().is_none());
+
+        let is_not_null = col("k0").is_not_null();
+        let input = new_scan_input(
+            metadata.clone(),
+            vec![col("ts").gt_eq(lit(1000)), is_not_null.clone()],
+        )
+        .await
+        .build();
+        assert!(input.scan_fingerprint().is_none());
+
+        // A real tag predicate still qualifies and keeps the null check in the filters.
+        let input = new_scan_input(
+            metadata,
+            vec![
+                col("ts").gt_eq(lit(1000)),
+                is_not_null.clone(),
+                col("k1").eq(lit(1u32)),
+            ],
+        )
+        .await
+        .build();
+        let fingerprint = input.scan_fingerprint().unwrap();
+        assert!(fingerprint.filters().contains(&is_not_null.to_string()));
     }
 
     #[tokio::test]
