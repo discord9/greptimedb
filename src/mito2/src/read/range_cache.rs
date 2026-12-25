@@ -134,6 +134,9 @@ struct FileReadFingerprint {
     source_region: RegionId,
     file_sequence: Option<u64>,
     preserve_row_sequence: bool,
+    /// Snapshot bound kept for this file read, or `None` when a known
+    /// `FileMeta::sequence` at or below the bound lets scans share an entry
+    /// (see [`file_read_snapshot_sequence`]).
     snapshot_sequence: Option<u64>,
     pre_filter_mode: PreFilterMode,
 }
@@ -276,7 +279,11 @@ pub(crate) fn build_range_cache_key(
                 source_region: handle.region_id(),
                 file_sequence: file.sequence.map(|sequence| sequence.get()),
                 preserve_row_sequence: file.preserve_row_sequence,
-                snapshot_sequence: stream_ctx.input.snapshot_sequence,
+                snapshot_sequence: file_read_snapshot_sequence(
+                    stream_ctx.input.snapshot_sequence,
+                    file,
+                    stream_ctx.input.sequence_range,
+                ),
                 pre_filter_mode: partition_pruner.map_or_else(
                     || stream_ctx.range_pre_filter_mode(part_range),
                     |pruner| pruner.pre_filter_mode(index.index - stream_ctx.input.num_memtables()),
@@ -325,6 +332,26 @@ pub(crate) fn build_range_cache_key(
         region_id: stream_ctx.input.region_metadata().region_id,
         row_groups,
         scan,
+    })
+}
+
+/// Returns the snapshot bound to keep for one file read in the cache key.
+///
+/// The flat Parquet stream that fills the cache filters rows by `sequence_range` only;
+/// a snapshot bound applies to memtable reads. `FileMeta::sequence` can be an admission
+/// marker rather than a row maximum. Only omit the bound for ordinary Parquet reads
+/// without a sequence range when the recorded file sequence is known and <= the bound.
+fn file_read_snapshot_sequence(
+    snapshot_sequence: Option<u64>,
+    file: &crate::sst::file::FileMeta,
+    sequence_range: Option<SequenceRange>,
+) -> Option<u64> {
+    snapshot_sequence.filter(|&snapshot| {
+        sequence_range.is_some()
+            || !file.format.is_parquet()
+            || file
+                .sequence
+                .is_none_or(|sequence| sequence.get() > snapshot)
     })
 }
 
@@ -1321,6 +1348,35 @@ mod tests {
                 .iter()
                 .all(|source| source.snapshot_sequence == Some(42))
         );
+    }
+
+    #[test]
+    fn test_file_read_snapshot_sequence() {
+        use std::num::NonZeroU64;
+
+        use crate::sst::file::{FileFormat, FileMeta, NarthexSamplesMeta};
+
+        let parquet = FileMeta {
+            sequence: NonZeroU64::new(5),
+            ..Default::default()
+        };
+        // A bound at or above the recorded sequence leaves the key.
+        assert_eq!(file_read_snapshot_sequence(Some(5), &parquet, None), None);
+        assert_eq!(file_read_snapshot_sequence(Some(9), &parquet, None), None);
+        // An earlier bound, another format and an exact range keep it.
+        let earlier = file_read_snapshot_sequence(Some(4), &parquet, None);
+        assert_eq!(earlier, Some(4));
+        let narthex = FileMeta {
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                parts: Default::default(),
+            })),
+            ..parquet.clone()
+        };
+        let other_format = file_read_snapshot_sequence(Some(9), &narthex, None);
+        assert_eq!(other_format, Some(9));
+        let exact = Some(SequenceRange::LtEq { max: 9 });
+        let ranged = file_read_snapshot_sequence(Some(9), &parquet, exact);
+        assert_eq!(ranged, Some(9));
     }
 
     fn new_partition_pruner(
