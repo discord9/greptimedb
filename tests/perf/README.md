@@ -29,6 +29,14 @@ python3 tests/perf/prometheus_labels.py --url http://127.0.0.1:4000 --smoke
 python3 tests/perf/prometheus_labels.py --url http://127.0.0.1:4000
 ```
 
+```bash
+# Large: start a separate fresh GreptimeDB instance for this run first.
+# 10240 metrics, 3M unique series, 1.2M distinct pods, 5120 workloads,
+# 640 namespaces, 5120 nodes, 20 repetitions. Mutually exclusive with --smoke.
+# Same case set and report shape as the default run, so the two compare directly.
+python3 tests/perf/prometheus_labels.py --url http://127.0.0.1:4000 --large
+```
+
 It writes deterministic Kubernetes-like skewed data through
 `/v1/prometheus/write?physical_table=...&experimental_narthex=true` in batches,
 flushes the physical table, and verifies `SHOW CREATE TABLE` reports Narthex.

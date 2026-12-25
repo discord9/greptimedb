@@ -39,6 +39,7 @@ SEED, TS_MS, WINDOW_S, BASE_URL = 20260101, 1704067200000, 60, None
 Cfg = namedtuple("Cfg", "metrics series namespaces workloads pods nodes iterations")
 FULL = Cfg(1024, 300000, 64, 512, 120000, 512, 20)
 SMOKE = Cfg(40, 2400, 8, 32, 1024, 64, 3)
+LARGE = Cfg(10240, 3000000, 640, 5120, 1200000, 5120, 20)
 CLUSTERS = ("us-east-1-prod", "us-west-2-prod", "eu-central-1-prod")
 NS_ROOTS = (
     "prod-checkout prod-payments prod-catalog prod-identity prod-search prod-orders "
@@ -130,7 +131,8 @@ def allocate(total, count, alpha):
     remaining = total - count
     if remaining < 0:
         raise ValueError("--series must be at least --metrics")
-    raw = [remaining * w / sum(weights) for w in weights]
+    total_weight = sum(weights)
+    raw = [remaining * w / total_weight for w in weights]
     floors = [math.floor(v) for v in raw]
     counts = [1 + f for f in floors]
     order = sorted(range(count), key=lambda i: (-(raw[i] - floors[i]), i))
@@ -171,7 +173,7 @@ class Dataset:
         ]
         self.workload_ns = [i % cfg.namespaces for i in range(cfg.workloads)]
         self.nodes = [
-            f"ip-10-{10 + (i // 512) % 200}.{(i // 16) % 256}.{i % 256}.ec2.internal"
+            f"ip-10-{10 + (i // 65536) % 200}.{(i // 256) % 256}.{i % 256}.ec2.internal"
             for i in range(cfg.nodes)
         ]
         self.node_clusters = [CLUSTERS[i % len(CLUSTERS)] for i in range(cfg.nodes)]
@@ -415,7 +417,7 @@ def send_batch(db, physical_table, batch):
     return len(body), time.perf_counter() - started
 
 
-def ingest(db, physical_table, dataset, cases):
+def ingest(db, physical_table, dataset):
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     started = time.monotonic()
     stats = {"batches": 0, "series_sent": 0, "bytes": 0, "write": 0.0}
@@ -429,10 +431,7 @@ def ingest(db, physical_table, dataset, cases):
     try:
         seed = []
         for metric_index in range(dataset.cfg.metrics):
-            labels = dataset.labels(metric_index, 0)
-            for case in cases:
-                case.observe(labels)
-            seed.append(labels)
+            seed.append(dataset.labels(metric_index, 0))
             if len(seed) >= 128:
                 record(*send_batch(db, physical_table, seed), len(seed))
                 seed = []
@@ -441,10 +440,7 @@ def ingest(db, physical_table, dataset, cases):
         pending, inflight = [], []
         for metric_index in range(dataset.cfg.metrics):
             for local_index in range(1, dataset.metric_counts[metric_index]):
-                labels = dataset.labels(metric_index, local_index)
-                for case in cases:
-                    case.observe(labels)
-                pending.append(labels)
+                pending.append(dataset.labels(metric_index, local_index))
                 if len(pending) >= 2000:
                     inflight.append(pool.submit(send_batch, db, physical_table, pending))
                     stats["series_sent"] += len(pending)
@@ -552,13 +548,20 @@ def main(argv=None):
     global BASE_URL
     parser = argparse.ArgumentParser(description="Local Prometheus labels Narthex HTTP perf case.")
     parser.add_argument("--url", required=True, help="GreptimeDB HTTP base URL")
-    parser.add_argument("--smoke", action="store_true", help="fast small dataset")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--smoke", action="store_true", help="fast small dataset")
+    size.add_argument("--large", action="store_true", help="large multi-million series dataset")
     parser.add_argument("--concurrency", type=int, default=1, help="concurrent repeated refreshes")
     args = parser.parse_args(argv)
     if args.concurrency < 1:
         parser.error("--concurrency must be >= 1")
     BASE_URL = args.url.rstrip("/")
-    cfg = SMOKE if args.smoke else FULL
+    if args.large:
+        cfg = LARGE
+    elif args.smoke:
+        cfg = SMOKE
+    else:
+        cfg = FULL
     run_id = secrets.token_hex(4)
     physical_table, db = f"plp_{run_id}_physical", "public"
     dataset = Dataset(cfg, run_id)
@@ -571,6 +574,7 @@ def main(argv=None):
         "physical_table": physical_table,
         "config": {
             "smoke": args.smoke,
+            "large": args.large,
             "metrics": cfg.metrics,
             "series": cfg.series,
             "namespaces": cfg.namespaces,
@@ -618,7 +622,7 @@ def main(argv=None):
             "distinct_pods": cfg.pods,
             "max_series_in_one_metric": max(dataset.metric_counts),
         }
-        report["ingest"] = ingest(db, physical_table, dataset, cases)
+        report["ingest"] = ingest(db, physical_table, dataset)
         report["narthex"] = check_narthex(db, physical_table, cfg.metrics, dataset.prefix)
         results = {}
         for case in cases:
