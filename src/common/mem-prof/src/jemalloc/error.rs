@@ -54,6 +54,17 @@ pub enum Error {
         error: tikv_jemalloc_ctl::Error,
     },
 
+    #[snafu(display("Failed to {} for heap profile: {:?}", operation, path))]
+    ProfileFileIo {
+        operation: &'static str,
+        path: PathBuf,
+        #[snafu(source)]
+        error: std::io::Error,
+    },
+
+    #[snafu(display("Heap profile is empty: {:?}", path))]
+    EmptyProfile { path: PathBuf },
+
     #[snafu(display("Failed to activate heap profiling"))]
     ActivateProf {
         #[snafu(source)]
@@ -105,6 +116,8 @@ impl ErrorExt for Error {
             Error::BuildTempPath { .. } => StatusCode::Internal,
             Error::OpenTempFile { .. } => StatusCode::StorageUnavailable,
             Error::DumpProfileData { .. } => StatusCode::StorageUnavailable,
+            Error::ProfileFileIo { .. } => StatusCode::StorageUnavailable,
+            Error::EmptyProfile { .. } => StatusCode::Internal,
             Error::ActivateProf { .. } => StatusCode::Internal,
             Error::DeactivateProf { .. } => StatusCode::Internal,
             Error::ReadOptBackgroundThread { .. } => StatusCode::Internal,
@@ -117,7 +130,9 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
-            Error::OpenTempFile { error, .. } => retry_hint_from_io_error(error),
+            Error::OpenTempFile { error, .. } | Error::ProfileFileIo { error, .. } => {
+                retry_hint_from_io_error(error)
+            }
             Error::DumpProfileData { .. } => RetryHint::Retryable,
             _ => RetryHint::NonRetryable,
         }

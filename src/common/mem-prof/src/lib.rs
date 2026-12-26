@@ -19,12 +19,18 @@ mod jemalloc;
 #[cfg(not(windows))]
 pub use jemalloc::{
     activate_heap_profile, deactivate_heap_profile, dump_flamegraph, dump_pprof, dump_profile,
-    enable_background_threads, is_gdump_active, is_heap_profile_active, set_gdump_active,
-    symbolicate_jeheap,
+    dump_profile_to_dir, enable_background_threads, is_gdump_active, is_heap_profile_active,
+    set_gdump_active, symbolicate_jeheap,
 };
 
 #[cfg(windows)]
 pub async fn dump_profile() -> error::Result<Vec<u8>> {
+    error::ProfilingNotSupportedSnafu.fail()
+}
+
+/// Writes a raw heap profile into an existing directory. Unsupported on Windows.
+#[cfg(windows)]
+pub fn dump_profile_to_dir(_dir: &std::path::Path) -> error::Result<std::path::PathBuf> {
     error::ProfilingNotSupportedSnafu.fail()
 }
 

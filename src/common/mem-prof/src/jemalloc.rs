@@ -16,12 +16,14 @@ mod error;
 
 use std::ffi::{CString, c_char};
 use std::io::BufReader;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use error::{
     ActivateProfSnafu, BuildTempPathSnafu, DeactivateProfSnafu, DumpProfileDataSnafu,
-    EnableBackgroundThreadsSnafu, OpenTempFileSnafu, ProfilingNotEnabledSnafu,
-    ReadOptBackgroundThreadSnafu, ReadOptProfSnafu, ReadProfActiveSnafu,
+    EmptyProfileSnafu, EnableBackgroundThreadsSnafu, OpenTempFileSnafu, ProfileFileIoSnafu,
+    ProfilingNotEnabledSnafu, ReadOptBackgroundThreadSnafu, ReadOptProfSnafu, ReadProfActiveSnafu,
 };
 use jemalloc_pprof_mappings::MAPPINGS;
 use jemalloc_pprof_utils::{FlamegraphOptions, StackProfile, parse_jeheap};
@@ -45,36 +47,94 @@ pub async fn dump_profile() -> Result<Vec<u8>> {
         .build()
     })?;
 
-    let mut path_buf = PathBuf::from(tmp_path.path());
-    path_buf.push("greptimedb.hprof");
+    let path = tmp_path.path().join("greptimedb.hprof");
+    dump_profile_to_path(&path)?;
 
-    let path = path_buf
-        .to_str()
-        .ok_or_else(|| BuildTempPathSnafu { path: &path_buf }.build())?
-        .to_string();
-
-    let mut bytes = CString::new(path.as_str())
-        .map_err(|_| BuildTempPathSnafu { path: &path_buf }.build())?
-        .into_bytes_with_nul();
-
-    {
-        // #safety: we always expect a valid temp file path to write profiling data to.
-        let ptr = bytes.as_mut_ptr() as *mut c_char;
-        unsafe {
-            tikv_jemalloc_ctl::raw::write(PROF_DUMP, ptr)
-                .context(DumpProfileDataSnafu { path: path_buf })?
-        }
-    }
-
-    let mut f = tokio::fs::File::open(path.as_str())
+    let mut f = tokio::fs::File::open(&path)
         .await
-        .context(OpenTempFileSnafu { path: &path })?;
+        .with_context(|_| OpenTempFileSnafu {
+            path: path.display().to_string(),
+        })?;
     let mut buf = vec![];
     let _ = f
         .read_to_end(&mut buf)
         .await
-        .context(OpenTempFileSnafu { path })?;
+        .with_context(|_| OpenTempFileSnafu {
+            path: path.display().to_string(),
+        })?;
     Ok(buf)
+}
+
+/// Writes a raw jemalloc profile into an existing, trusted directory and returns its unique path.
+///
+/// The directory must be writable only by trusted processes: jemalloc reopens the temporary
+/// file by name. The caller must enable profiling and run this blocking function off async
+/// runtime threads. This function does not change the profiling active state and may dump
+/// little or no allocation data if sampling was not activated ahead of time.
+///
+/// Only a successful nonempty dump is published without replacing a snapshot. The returned
+/// path is absolute. A crash may leave a temporary file. This function does not sync file or
+/// directory data.
+pub fn dump_profile_to_dir(dir: &Path) -> Result<PathBuf> {
+    ensure!(is_prof_enabled()?, ProfilingNotEnabledSnafu);
+
+    let file = tempfile::Builder::new()
+        .prefix(".heap-profile-")
+        .suffix(".tmp")
+        .rand_bytes(16)
+        .tempfile_in(dir)
+        .with_context(|_| ProfileFileIoSnafu {
+            operation: "create temporary file",
+            path: dir.to_path_buf(),
+        })?;
+    let path = file.path();
+    dump_profile_to_path(path)?;
+    let len = file
+        .as_file()
+        .metadata()
+        .with_context(|_| ProfileFileIoSnafu {
+            operation: "inspect temporary file",
+            path: path.to_path_buf(),
+        })?
+        .len();
+    ensure!(len > 0, EmptyProfileSnafu { path });
+
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix('.'))
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .ok_or_else(|| BuildTempPathSnafu { path }.build())?;
+    let snapshot = path.with_file_name(format!("{name}.jeheap"));
+    file.persist_noclobber(&snapshot)
+        .map_err(|err| err.error)
+        .with_context(|_| ProfileFileIoSnafu {
+            operation: "publish profile",
+            path: snapshot.clone(),
+        })?;
+    Ok(snapshot)
+}
+
+fn dump_profile_to_path(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let path_bytes = path.as_os_str().as_bytes();
+    #[cfg(not(unix))]
+    let path_bytes = path
+        .to_str()
+        .ok_or_else(|| BuildTempPathSnafu { path }.build())?
+        .as_bytes();
+
+    let mut bytes = CString::new(path_bytes)
+        .map_err(|_| BuildTempPathSnafu { path }.build())?
+        .into_bytes_with_nul();
+    let ptr = bytes.as_mut_ptr() as *mut c_char;
+    // SAFETY: `ptr` is a valid NUL-terminated path for the duration of `prof.dump`.
+    unsafe {
+        tikv_jemalloc_ctl::raw::write(PROF_DUMP, ptr).with_context(|_| DumpProfileDataSnafu {
+            path: path.to_path_buf(),
+        })?
+    }
+    Ok(())
 }
 
 async fn dump_profile_to_stack_profile() -> Result<StackProfile> {
