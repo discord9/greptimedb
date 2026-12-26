@@ -644,17 +644,22 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
     meta.primary_key[2..].reverse();
     let meta = Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap());
     let codec = SparsePrimaryKeyCodec::new(&meta);
-    let keys: Vec<_> = (0..4)
+    let keys: Vec<_> = (0_u64..4)
         .map(|row| {
             let mut key = Vec::new();
             codec.encode_internal(1, row + 1, &mut key).unwrap();
-            let value = if row % 2 == 0 { "keep" } else { "drop" };
+            let filter_value = if row % 2 == 0 { "keep" } else { "drop" };
+            let values = (4_u32..84)
+                .filter(|id| (id + (row / 2) as u32) % 8 != 0)
+                .map(|id| (id, format!("value_{id:03}_row_{row}")))
+                .collect::<Vec<_>>();
+            assert!(values.len() > 65);
             codec
                 .encode_to_vec(
-                    std::iter::once((0, ValueRef::String(value))).chain(
-                        (4..84)
-                            .filter(|id| (id + (row / 2) as u32) % 3 != 0)
-                            .map(|id| (id, ValueRef::String(value))),
+                    std::iter::once((0, ValueRef::String(filter_value))).chain(
+                        values
+                            .iter()
+                            .map(|(id, value)| (*id, ValueRef::String(value))),
                     ),
                     &mut key,
                 )
@@ -673,15 +678,57 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
         .unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     let handle = handle_of(file, writer).await;
-    let manager = Arc::new(
+
+    let mut evolved = meta.as_ref().clone();
+    evolved.column_metadatas.push(ColumnMetadata {
+        column_schema: ColumnSchema::new("added", ConcreteDataType::string_datatype(), true),
+        semantic_type: SemanticType::Tag,
+        column_id: 84,
+    });
+    evolved.primary_key.push(84);
+    let evolved = RegionMetadataBuilder::from_existing(evolved)
+        .build()
+        .unwrap();
+    let mut projection = (4..84)
+        .rev()
+        .map(|id| format!("label_{id:03}"))
+        .collect::<Vec<_>>();
+    projection.extend(
+        [
+            "tag_0",
+            "tag_1",
+            "added",
+            TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            ROW_COUNT_COLUMN,
+            "tag_0",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let mut req = SeriesReadRequest {
+        projection: projection.clone(),
+        ..Default::default()
+    };
+    req.filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
+    req.filter_exprs = vec![datafusion_expr::col("tag_0").eq(datafusion_expr::lit("keep"))].into();
+    req.time_range = Some(TimestampRange::new(
+        Timestamp::new_millisecond(0),
+        Timestamp::new_millisecond(1000),
+    ));
+
+    let strategy = CacheStrategy::EnableAll(Arc::new(
         CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
             .index_result_cache_size(8 * 1024 * 1024)
             .prefilter_result_cache_size(1024 * 1024)
             .build(),
-    );
-    let cached = CacheStrategy::EnableAll(manager.clone()).narthex_cache();
-    for cache in [None, cached] {
-        let has_cache = cache.is_some();
+    ));
+    let (store, reads) = record_reads(store);
+    let mut results = Vec::new();
+    for cache in [None, strategy.narthex_cache()] {
+        let cached = cache.is_some();
         let mut reader = super::reader::ColumnarReader::open_cached(
             store.clone(),
             handle.clone(),
@@ -690,64 +737,38 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
         )
         .await
         .unwrap();
-        let mut evolved = meta.as_ref().clone();
-        evolved.column_metadatas.push(ColumnMetadata {
-            column_schema: ColumnSchema::new("added", ConcreteDataType::string_datatype(), true),
-            semantic_type: SemanticType::Tag,
-            column_id: 84,
-        });
-        evolved.primary_key.push(84);
-        let evolved = RegionMetadataBuilder::from_existing(evolved)
-            .build()
-            .unwrap();
         reader.adapt_tags(&evolved).unwrap();
-        let mut projection: Vec<String> =
-            (4..84).rev().map(|id| format!("label_{id:03}")).collect();
-        projection.extend(
-            [
-                "tag_0",
-                "tag_1",
-                "added",
-                TABLE_ID_COLUMN,
-                TSID_COLUMN,
-                ROW_COUNT_COLUMN,
-                "tag_0",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        let mut req = SeriesReadRequest {
-            projection: projection.clone(),
-            ..Default::default()
-        };
-        req.filters
-            .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
-        req.filter_exprs =
-            vec![datafusion_expr::col("tag_0").eq(datafusion_expr::lit("keep"))].into();
-        req.time_range = Some(TimestampRange::new(
-            Timestamp::new_millisecond(0),
-            Timestamp::new_millisecond(1000),
-        ));
-        for _ in 0..2 {
+        for warm in [false, true] {
+            reads.clear();
             let batches = reader
                 .read(req.clone())
                 .unwrap()
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
+            let observed_reads = reads.take();
+            assert_eq!(observed_reads.is_empty(), cached && warm);
             let mut rows = 0;
-            for batch in batches {
-                assert_eq!(batch.num_columns(), projection.len());
+            for batch in &batches {
                 let schema = batch.schema();
-                for (index, (column, name)) in batch.columns().iter().zip(&projection).enumerate() {
-                    assert_eq!(schema.field(index).name(), name);
-                    for row in 0..batch.num_rows() {
-                        let tsid = batch
-                            .column(84)
-                            .as_any()
-                            .downcast_ref::<UInt64Array>()
-                            .unwrap()
-                            .value(row);
+                assert_eq!(
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| field.name())
+                        .collect::<Vec<_>>(),
+                    projection.iter().collect::<Vec<_>>()
+                );
+                let tsids = batch
+                    .column_by_name(TSID_COLUMN)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let tsid = tsids.value(row);
+                    assert_eq!(tsid, (rows + row) as u64 * 2 + 1);
+                    for (name, column) in projection.iter().zip(batch.columns()) {
                         match name.as_str() {
                             TABLE_ID_COLUMN => assert_eq!(
                                 column
@@ -757,7 +778,7 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
                                     .value(row),
                                 1
                             ),
-                            TSID_COLUMN => assert_eq!(tsid, (rows + row) as u64 * 2 + 1),
+                            TSID_COLUMN => (),
                             ROW_COUNT_COLUMN => assert_eq!(
                                 column
                                     .as_any()
@@ -778,10 +799,14 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
                             _ => {
                                 let id: u64 = name[6..].parse().unwrap();
                                 let values = column.as_any().downcast_ref::<StringArray>().unwrap();
-                                if (id + (tsid - 1) / 2) % 3 == 0 {
+                                if (id + (tsid - 1) / 2) % 8 == 0 {
                                     assert!(values.is_null(row), "{name}, TSID {tsid}");
                                 } else {
-                                    assert_eq!(values.value(row), "keep", "{name}, TSID {tsid}");
+                                    assert_eq!(
+                                        values.value(row),
+                                        format!("value_{id:03}_row_{}", tsid - 1),
+                                        "{name}, TSID {tsid}"
+                                    );
                                 }
                             }
                         }
@@ -790,50 +815,11 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
                 rows += batch.num_rows();
             }
             assert_eq!(rows, 2);
+            results.push(batches);
         }
-        if has_cache {
-            use super::reader::Decoded;
-            use crate::cache::index::result_cache::SeriesIndexKey;
-
-            let catalog = reader.catalog();
-            let trailer = catalog.final_trailer;
-            let payload = trailer.root.payload;
-            let bytes = store
-                .read_with(&part_path(&handle, trailer.part_id))
-                .range(payload.offset..payload.end().unwrap())
-                .await
-                .unwrap()
-                .to_bytes();
-            let page = super::Page::decode(
-                &payload.unpack(&bytes).unwrap(),
-                &trailer.root,
-                1,
-                trailer.payload_end,
-                &catalog.tags,
-                true,
-            )
-            .unwrap();
-            let cache = manager.index_result_cache().unwrap();
-            let blocks = page.blocks().unwrap();
-            assert_eq!(blocks.len(), 2);
-            for block in blocks {
-                assert!(block.columns.len() > 65);
-                for column in &block.columns {
-                    if column.name.as_ref() == "tag_0" || column.ordinal.is_some() {
-                        let key = SeriesIndexKey {
-                            generation: handle.meta_ref().file_id,
-                            part_id: trailer.part_id,
-                            offset: column.payload.offset,
-                        };
-                        let value = cache
-                            .load_series_column(key, async { panic!("expected cached column") })
-                            .await
-                            .unwrap();
-                        assert!(matches!(value.as_ref(), Decoded::Strings(_)));
-                    }
-                }
-            }
-        }
+    }
+    for actual in &results[1..] {
+        assert_eq!(actual, &results[0]);
     }
 }
 
@@ -3004,21 +2990,20 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
-    let mut request = request(&["tag_0", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"]);
-    request
-        .filters
-        .push(SimpleFilterEvaluator::new("tag_0".into(), "b", Operator::Eq).unwrap());
+    let mut req = request(&["tag_0", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"]);
+    req.filters
+        .push(SimpleFilterEvaluator::new(TSID_COLUMN.into(), 2_u64, Operator::Eq).unwrap());
     let batches = reader
-        .read(request)
+        .read(req)
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
     assert_eq!(batches.len(), 1);
-    let projected_batch = &batches[0];
-    assert_eq!(projected_batch.num_rows(), 1);
+    let projected = &batches[0];
+    assert_eq!(projected.num_rows(), 1);
     assert_eq!(
-        projected_batch
+        projected
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
@@ -3027,7 +3012,7 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         "b"
     );
     assert_eq!(
-        projected_batch
+        projected
             .column(1)
             .as_any()
             .downcast_ref::<UInt32Array>()
@@ -3035,9 +3020,9 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
             .value(0),
         1
     );
-    assert!(projected_batch.column(2).is_null(0));
+    assert!(projected.column(2).is_null(0));
     assert_eq!(
-        projected_batch
+        projected
             .column(3)
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -3045,7 +3030,7 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
             .value(0),
         2
     );
-    assert_eq!(projected_batch.column(0), projected_batch.column(4));
+    assert_eq!(projected.column(0), projected.column(4));
 
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
