@@ -622,6 +622,221 @@ async fn reordered_repeated_projection_keeps_requested_order() {
     );
 }
 
+#[tokio::test]
+async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
+    use datatypes::value::ValueRef;
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let store = store();
+    let mut meta = metadata().as_ref().clone();
+    for id in 4..84 {
+        meta.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                format!("label_{id:03}"),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        });
+        meta.primary_key.push(id);
+    }
+    meta.primary_key[2..].reverse();
+    let meta = Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap());
+    let codec = SparsePrimaryKeyCodec::new(&meta);
+    let keys: Vec<_> = (0..4)
+        .map(|row| {
+            let mut key = Vec::new();
+            codec.encode_internal(1, row + 1, &mut key).unwrap();
+            let value = if row % 2 == 0 { "keep" } else { "drop" };
+            codec
+                .encode_to_vec(
+                    std::iter::once((0, ValueRef::String(value))).chain(
+                        (4..84)
+                            .filter(|id| (id + (row / 2) as u32) % 3 != 0)
+                            .map(|id| (id, ValueRef::String(value))),
+                    ),
+                    &mut key,
+                )
+                .unwrap();
+            key
+        })
+        .collect();
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let file = entry();
+    let mut writer = format
+        .writer(meta.clone(), store.clone(), &file)
+        .await
+        .unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    let handle = handle_of(file, writer).await;
+    let manager = Arc::new(
+        CacheManager::builder()
+            .index_result_cache_size(8 * 1024 * 1024)
+            .prefilter_result_cache_size(1024 * 1024)
+            .build(),
+    );
+    let cached = CacheStrategy::EnableAll(manager.clone()).narthex_cache();
+    for cache in [None, cached] {
+        let has_cache = cache.is_some();
+        let mut reader = super::reader::ColumnarReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            &region_dir(),
+            cache,
+        )
+        .await
+        .unwrap();
+        let mut evolved = meta.as_ref().clone();
+        evolved.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("added", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Tag,
+            column_id: 84,
+        });
+        evolved.primary_key.push(84);
+        let evolved = RegionMetadataBuilder::from_existing(evolved)
+            .build()
+            .unwrap();
+        reader.adapt_tags(&evolved).unwrap();
+        let mut projection: Vec<String> =
+            (4..84).rev().map(|id| format!("label_{id:03}")).collect();
+        projection.extend(
+            [
+                "tag_0",
+                "tag_1",
+                "added",
+                TABLE_ID_COLUMN,
+                TSID_COLUMN,
+                ROW_COUNT_COLUMN,
+                "tag_0",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let mut req = SeriesReadRequest {
+            projection: projection.clone(),
+            ..Default::default()
+        };
+        req.filters
+            .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
+        req.filter_exprs =
+            vec![datafusion_expr::col("tag_0").eq(datafusion_expr::lit("keep"))].into();
+        req.time_range = Some(TimestampRange::new(
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(1000),
+        ));
+        for _ in 0..2 {
+            let batches = reader
+                .read(req.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut rows = 0;
+            for batch in batches {
+                assert_eq!(batch.num_columns(), projection.len());
+                let schema = batch.schema();
+                for (index, (column, name)) in batch.columns().iter().zip(&projection).enumerate() {
+                    assert_eq!(schema.field(index).name(), name);
+                    for row in 0..batch.num_rows() {
+                        let tsid = batch
+                            .column(84)
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap()
+                            .value(row);
+                        match name.as_str() {
+                            TABLE_ID_COLUMN => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<UInt32Array>()
+                                    .unwrap()
+                                    .value(row),
+                                1
+                            ),
+                            TSID_COLUMN => assert_eq!(tsid, (rows + row) as u64 * 2 + 1),
+                            ROW_COUNT_COLUMN => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<UInt64Array>()
+                                    .unwrap()
+                                    .value(row),
+                                1
+                            ),
+                            "tag_0" => assert_eq!(
+                                column
+                                    .as_any()
+                                    .downcast_ref::<StringArray>()
+                                    .unwrap()
+                                    .value(row),
+                                "keep"
+                            ),
+                            "tag_1" | "added" => assert!(column.is_null(row)),
+                            _ => {
+                                let id: u64 = name[6..].parse().unwrap();
+                                let values = column.as_any().downcast_ref::<StringArray>().unwrap();
+                                if (id + (tsid - 1) / 2) % 3 == 0 {
+                                    assert!(values.is_null(row), "{name}, TSID {tsid}");
+                                } else {
+                                    assert_eq!(values.value(row), "keep", "{name}, TSID {tsid}");
+                                }
+                            }
+                        }
+                    }
+                }
+                rows += batch.num_rows();
+            }
+            assert_eq!(rows, 2);
+        }
+        if has_cache {
+            use super::reader::Decoded;
+            use crate::cache::index::result_cache::SeriesIndexKey;
+
+            let catalog = reader.catalog();
+            let trailer = catalog.final_trailer;
+            let payload = trailer.root.payload;
+            let bytes = store
+                .read_with(&part_path(&handle, trailer.part_id))
+                .range(payload.offset..payload.end().unwrap())
+                .await
+                .unwrap()
+                .to_bytes();
+            let page = super::Page::decode(
+                &payload.unpack(&bytes).unwrap(),
+                &trailer.root,
+                1,
+                trailer.payload_end,
+                &catalog.tags,
+                true,
+            )
+            .unwrap();
+            let cache = manager.index_result_cache().unwrap();
+            let blocks = page.blocks().unwrap();
+            assert_eq!(blocks.len(), 2);
+            for block in blocks {
+                assert!(block.columns.len() > 65);
+                for column in &block.columns {
+                    if column.name.as_ref() == "tag_0" || column.ordinal.is_some() {
+                        let key = SeriesIndexKey {
+                            generation: handle.meta_ref().file_id,
+                            part_id: trailer.part_id,
+                            offset: column.payload.offset,
+                        };
+                        let value = cache
+                            .load_series_column(key, async { panic!("expected cached column") })
+                            .await
+                            .unwrap();
+                        assert!(matches!(value.as_ref(), Decoded::Strings(_)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
 async fn read_rows(
     format: &ColumnarSeriesFormat,
@@ -2789,6 +3004,48 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
+    let mut request = request(&["tag_0", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"]);
+    request
+        .filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "b", Operator::Eq).unwrap());
+    let batches = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    let projected_batch = &batches[0];
+    assert_eq!(projected_batch.num_rows(), 1);
+    assert_eq!(
+        projected_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "b"
+    );
+    assert_eq!(
+        projected_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+    assert!(projected_batch.column(2).is_null(0));
+    assert_eq!(
+        projected_batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+    assert_eq!(projected_batch.column(0), projected_batch.column(4));
 
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
