@@ -713,10 +713,10 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
     req.filters
         .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
     req.filter_exprs = vec![datafusion_expr::col("tag_0").eq(datafusion_expr::lit("keep"))].into();
-    req.time_range = Some(TimestampRange::new(
+    req.time_range = TimestampRange::new(
         Timestamp::new_millisecond(0),
         Timestamp::new_millisecond(1000),
-    ));
+    );
 
     let strategy = CacheStrategy::EnableAll(Arc::new(
         CacheManager::builder()
