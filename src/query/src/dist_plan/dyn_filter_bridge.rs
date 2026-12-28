@@ -345,7 +345,7 @@ fn attach_initial_snapshot(
 /// Initial snapshot of a captured filter, or `None` when regions must not be filtered yet.
 ///
 /// A predicate transport cannot represent (or that does not fit the payload budget) is
-/// *not* replaced with `true`: only the initial snapshot is dropped (warn + metric), so the
+/// *not* replaced with `true`: only the initial snapshot is dropped (log + metric), so the
 /// region starts with no initial predicate but still receives the registration itself
 /// (filter id plus children) and installs its `true` placeholder. Later updates land in
 /// that placeholder - a representable payload, or the explicit `true` reset the registry
@@ -372,8 +372,9 @@ fn initial_snapshot(
             REMOTE_DYN_FILTER_ENCODE_TOTAL
                 .with_label_values(&["unsupported"])
                 .inc();
-            common_telemetry::warn!(
-                error; "Remote dyn filter initial snapshot is dropped because the predicate has no wire form"
+            common_telemetry::debug!(
+                "Remote dyn filter initial snapshot is dropped because the predicate has no wire form: {}",
+                error
             );
             return None;
         }
