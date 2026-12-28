@@ -420,7 +420,7 @@ mod tests {
             &self,
             filters: &[&Expr],
         ) -> Result<Vec<TableProviderFilterPushDown>> {
-            Ok(vec![self.pushdown; filters.len()])
+            Ok(vec![self.pushdown.clone(); filters.len()])
         }
 
         async fn scan(
@@ -891,7 +891,7 @@ mod tests {
             left,
             scan("hist_d", DataType::Int64),
             JoinType::Inner,
-            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+            vec![ts_column("hist_d.ts").lt_eq(ts_column("hist_t.ts"))],
         );
         assert_eq!(plan, optimize(plan.clone()));
     }
@@ -1067,8 +1067,8 @@ mod tests {
             unreachable!()
         };
         join.on = vec![(
-            datafusion_expr::cast(ts_column("d.value"), DataType::Utf8),
-            datafusion_expr::cast(ts_column("hist_t.value"), DataType::Utf8),
+            datafusion_expr::cast(ts_column("hist_t.host"), DataType::Int64),
+            datafusion_expr::cast(ts_column("d.host"), DataType::Int64),
         )];
         assert_eq!(plan, optimize(plan.clone()));
     }
