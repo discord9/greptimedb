@@ -630,7 +630,7 @@ fn plan_tree_names_native(tree: &Value) -> bool {
 fn is_native_operator_name(name: &str) -> bool {
     NATIVE_PROMQL_OPERATORS
         .iter()
-        .any(|operator| is_node_name(name, *operator))
+        .any(|operator| is_node_name(name, operator))
 }
 
 /// Whether `name` is `operator` as a whole word, so a name that only starts with the operator text
