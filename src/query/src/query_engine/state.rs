@@ -75,6 +75,7 @@ use crate::optimizer::factorized_join_agg::FactorizedJoinAggRule;
 use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
+use crate::optimizer::infer_join_time_bounds::InferJoinTimeBoundsRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
 use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
@@ -289,6 +290,12 @@ impl QueryEngineState {
             filter_pushdown_index,
             Arc::new(InferAggregateInputBoundsRule),
         );
+        // Placed after `PushDownFilter` so the bounds it just pushed into scans
+        // seed the inference; the next optimizer pass pushes the filters this
+        // rule inserts above join inputs down to those scans.
+        optimizer
+            .rules
+            .insert(filter_pushdown_index + 1, Arc::new(InferJoinTimeBoundsRule));
         if with_dist_planner {
             optimizer.rules.push(Arc::new(MergeScanProjection));
         }
