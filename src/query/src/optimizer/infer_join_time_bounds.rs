@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue};
+use datafusion_common::{
+    Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue, qualified_name,
+};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
@@ -78,7 +81,7 @@ fn prunes_right_input(join: &Join) -> bool {
 }
 
 fn inferred_right_filter(join: &Join) -> Result<Option<Expr>> {
-    if !prunes_right_input(join) || !right_input_passes_rows_through(&join.right) {
+    if !prunes_right_input(join) {
         return Ok(None);
     }
     let mut predicate: Option<Expr> = None;
@@ -110,6 +113,10 @@ fn inferred_right_filter(join: &Join) -> Result<Option<Expr>> {
             Some(previous) => and(previous, bound),
             None => bound,
         });
+    }
+    // Only a join that has a bound to add pays for inspecting the right input.
+    if predicate.is_some() && !right_input_passes_rows_through(&join.right) {
+        return Ok(None);
     }
     Ok(predicate)
 }
@@ -207,11 +214,23 @@ fn right_input_passes_rows_through(plan: &LogicalPlan) -> bool {
         }
         LogicalPlan::SubqueryAlias(alias) => right_input_passes_rows_through(&alias.input),
         LogicalPlan::Projection(projection) => {
-            projection.expr.iter().all(is_passthrough_expression)
+            has_distinct_flat_names(&projection.schema)
+                && projection.expr.iter().all(is_passthrough_expression)
                 && right_input_passes_rows_through(&projection.input)
         }
         _ => false,
     }
+}
+
+/// `PushDownFilter` keys its projection rewrite map by `qualified_name` but
+/// looks a predicate column up by `Column::flat_name`, so a projection that
+/// emits two fields with one flat name, `hist_d.ts` and `500 AS hist_d.ts`,
+/// turns `hist_d.ts <= 409` into `500 <= 409` below it.
+fn has_distinct_flat_names(schema: &DFSchema) -> bool {
+    let mut names = HashSet::with_capacity(schema.fields().len());
+    schema
+        .iter()
+        .all(|(qualifier, field)| names.insert(qualified_name(qualifier, field.name())))
 }
 
 fn is_passthrough_expression(expr: &Expr) -> bool {
@@ -413,7 +432,8 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_common::TableReference;
     use datafusion_expr::{
-        Distinct, DistinctOn, LogicalPlanBuilder, SortExpr, TableProviderFilterPushDown, col, lit,
+        Distinct, DistinctOn, LogicalPlanBuilder, Projection, SortExpr,
+        TableProviderFilterPushDown, col, lit,
     };
     use datafusion_optimizer::OptimizerContext;
     use datafusion_optimizer::optimizer::Optimizer;
@@ -1199,5 +1219,54 @@ mod tests {
             vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
         );
         assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    fn duplicate_flat_name_right_input() -> LogicalPlan {
+        let projection = Projection::try_new(
+            vec![
+                ts_column("hist_d.ts"),
+                lit(timestamp(500)).alias("hist_d.ts"),
+            ],
+            Arc::new(scan("hist_d", timestamp_type())),
+        )
+        .unwrap();
+        let flat_names: Vec<String> = projection
+            .schema
+            .iter()
+            .map(|(qualifier, field)| qualified_name(qualifier, field.name()))
+            .collect();
+        assert_eq!(vec!["hist_d.ts", "hist_d.ts"], flat_names);
+        LogicalPlanBuilder::from(LogicalPlan::Projection(projection))
+            .alias(TableReference::bare("d"))
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn duplicate_flat_name_projection_blocks_pruning() {
+        let ctx = context();
+        let plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            duplicate_flat_name_right_input(),
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
+        assert_eq!(plan, optimize(plan.clone()));
+
+        let optimized = optimize_with_pushdown(plan.clone());
+        assert!(
+            !plan_expressions(&optimized).contains(&bound("d.ts")),
+            "a bound above the projection would be rewritten to `500 <= 409`:\n{optimized}"
+        );
+        assert!(
+            !scan_filters(&optimized, "hist_d").contains(&bound("hist_d.ts")),
+            "the bound must not reach the scan below the projection:\n{optimized}"
+        );
+        assert_eq!(optimized, optimize_with_pushdown(optimized.clone()));
+
+        let expected = rows(&ctx, plan).await;
+        assert!(!expected.is_empty(), "{expected:?}");
+        assert_eq!(expected, rows(&ctx, optimized).await);
     }
 }
