@@ -6318,7 +6318,7 @@ async fn narthex_multi_partition_stream_survives_mid_series_drop() {
         .scan_series_partition(&ctx, &metrics, 0, &binding)
         .unwrap()
         .unwrap();
-    let survivor = scan
+    let mut survivor = scan
         .scan_series_partition(&ctx, &metrics, 1, &binding)
         .unwrap()
         .unwrap();
@@ -6346,10 +6346,21 @@ async fn narthex_multi_partition_stream_survives_mid_series_drop() {
     drop(first);
     drop(dropping);
 
-    let survivors = tokio::time::timeout(Duration::from_secs(60), survivor.try_collect::<Vec<_>>())
-        .await
-        .expect("a surviving partition must not deadlock after a sibling drops")
-        .unwrap();
+    let (survivors, error) = tokio::time::timeout(Duration::from_secs(60), async move {
+        let mut survivors = Vec::new();
+        loop {
+            match survivor.try_next().await {
+                Ok(Some(chunk)) => survivors.push(chunk),
+                Ok(None) => panic!(
+                    "a partially dropped sibling must report an incomplete scan instead of a normal EOF"
+                ),
+                Err(error) => break (survivors, error),
+            }
+        }
+    })
+    .await
+    .expect("a surviving partition must not deadlock after a sibling drops");
+    assert!(error.to_string().contains("incomplete"), "{error}");
     assert!(!survivors.is_empty());
     let mut previous: Option<Vec<u8>> = None;
     let mut seen = BTreeSet::new();
@@ -6664,7 +6675,6 @@ async fn read_local_window_chunk(chunk: &mut WindowSeriesChunk) -> Vec<RawSeries
     let mut reader = chunk.read_series(chunk.source.metrics.clone()).unwrap();
     let mut output = Vec::new();
     while let Some(item) = reader.try_next().await.unwrap() {
-        chunk.mark_delivered();
         output.push(item);
     }
     chunk.mark_complete();
@@ -6777,10 +6787,7 @@ async fn narthex_unread_window_claim_cancel_is_not_silent() {
         Err(error) => error,
         Ok(_) => panic!("an unread claim must not report normal EOF"),
     };
-    assert!(
-        error.to_string().contains("claimed series range"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("incomplete"), "{error}");
     drop(sibling);
     assert!(shared.state.lock().unwrap().canceled);
     assert!(
