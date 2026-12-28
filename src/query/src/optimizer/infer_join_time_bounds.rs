@@ -78,7 +78,7 @@ fn prunes_right_input(join: &Join) -> bool {
 }
 
 fn inferred_right_filter(join: &Join) -> Result<Option<Expr>> {
-    if !prunes_right_input(join) || !right_input_evaluates_totally(&join.right) {
+    if !prunes_right_input(join) || !right_input_passes_rows_through(&join.right) {
         return Ok(None);
     }
     let mut predicate: Option<Expr> = None;
@@ -192,11 +192,34 @@ fn is_key_operand(expr: &Expr) -> bool {
     matches!(expr, Expr::Column(_) | Expr::Literal(..))
 }
 
-/// Pruned right rows are never computed, so nothing below the inserted filter
-/// may be able to fail.
-fn right_input_evaluates_totally(plan: &LogicalPlan) -> bool {
-    plan.expressions().iter().all(is_total_expression)
-        && plan.inputs().into_iter().all(right_input_evaluates_totally)
+/// `Filter` pushdown sinks the inferred predicate through every node it can, so
+/// the right input may only chain a scan without a fetch, a filter, an alias
+/// and a projection of columns, literals and aliases. A row-selecting node such
+/// as `Distinct` or `Limit` would decide its rows among the filtered ones, and
+/// pruned rows are never computed, so nothing below may fail.
+fn right_input_passes_rows_through(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            scan.fetch.is_none() && scan.filters.iter().all(is_total_expression)
+        }
+        LogicalPlan::Filter(filter) => {
+            is_total_expression(&filter.predicate) && right_input_passes_rows_through(&filter.input)
+        }
+        LogicalPlan::SubqueryAlias(alias) => right_input_passes_rows_through(&alias.input),
+        LogicalPlan::Projection(projection) => {
+            projection.expr.iter().all(is_passthrough_expression)
+                && right_input_passes_rows_through(&projection.input)
+        }
+        _ => false,
+    }
+}
+
+fn is_passthrough_expression(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::Alias(alias) => is_passthrough_expression(&alias.expr),
+        _ => false,
+    }
 }
 
 fn is_total_expression(expr: &Expr) -> bool {
@@ -389,7 +412,9 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionContext;
     use datafusion_common::TableReference;
-    use datafusion_expr::{LogicalPlanBuilder, TableProviderFilterPushDown, col, lit};
+    use datafusion_expr::{
+        Distinct, DistinctOn, LogicalPlanBuilder, SortExpr, TableProviderFilterPushDown, col, lit,
+    };
     use datafusion_optimizer::OptimizerContext;
     use datafusion_optimizer::optimizer::Optimizer;
     use datafusion_optimizer::push_down_filter::PushDownFilter;
@@ -620,6 +645,17 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn plan_expressions(plan: &LogicalPlan) -> Vec<Expr> {
+        let mut expressions = plan.expressions();
+        if let LogicalPlan::TableScan(scan) = plan {
+            expressions.extend(scan.filters.iter().cloned());
+        }
+        for input in plan.inputs() {
+            expressions.extend(plan_expressions(input));
+        }
+        expressions
     }
 
     fn bound(column: &str) -> Expr {
@@ -1071,6 +1107,77 @@ mod tests {
             datafusion_expr::cast(ts_column("d.host"), DataType::Int64),
         )];
         assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    #[test]
+    fn alias_wrapped_projection_still_prunes() {
+        let right = LogicalPlanBuilder::from(scan("hist_d", timestamp_type()))
+            .project(vec![
+                ts_column("hist_d.ts"),
+                ts_column("hist_d.host"),
+                ts_column("hist_d.value").alias("v"),
+                lit(1_i64).alias("one"),
+            ])
+            .unwrap()
+            .alias(TableReference::bare("d"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            right,
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
+        let optimized = optimize_with_pushdown(plan);
+        assert!(
+            scan_filters(&optimized, "hist_d").contains(&bound("hist_d.ts")),
+            "{optimized}"
+        );
+    }
+
+    // `SELECT DISTINCT ON (host) ... ORDER BY host, ts DESC` keeps `ts = 500`
+    // of host `a`, while a `ts` filter below the distinct keeps `ts = 100`.
+    fn distinct_on_right_input() -> LogicalPlan {
+        let distinct = DistinctOn::try_new(
+            vec![ts_column("hist_d.host")],
+            vec![
+                ts_column("hist_d.host"),
+                ts_column("hist_d.ts"),
+                ts_column("hist_d.value"),
+            ],
+            Some(vec![
+                SortExpr::new(ts_column("hist_d.host"), true, false),
+                SortExpr::new(ts_column("hist_d.ts"), false, true),
+            ]),
+            Arc::new(scan("hist_d", timestamp_type())),
+        )
+        .unwrap();
+        LogicalPlanBuilder::from(LogicalPlan::Distinct(Distinct::On(distinct)))
+            .alias(TableReference::bare("d"))
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn distinct_on_right_input_blocks_pruning() {
+        let plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            distinct_on_right_input(),
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
+        let optimized = optimize_with_pushdown(plan);
+        assert!(
+            !plan_expressions(&optimized).contains(&bound("d.ts")),
+            "a bound above `DISTINCT ON` would sink below it:\n{optimized}"
+        );
+        assert!(
+            !scan_filters(&optimized, "hist_d").contains(&bound("hist_d.ts")),
+            "the bound must not reach the `DISTINCT ON` scan:\n{optimized}"
+        );
+        assert_eq!(optimized, optimize_with_pushdown(optimized.clone()));
     }
 
     #[test]
