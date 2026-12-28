@@ -19,7 +19,10 @@ use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::utils::split_conjunction;
-use datafusion_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Operator, and};
+use datafusion_expr::{
+    Expr, Filter, Join, JoinType, LogicalPlan, Operator, TableProviderFilterPushDown, TableScan,
+    and,
+};
 use datafusion_optimizer::optimizer::ApplyOrder;
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -75,7 +78,7 @@ fn prunes_right_input(join: &Join) -> bool {
 }
 
 fn inferred_right_filter(join: &Join) -> Result<Option<Expr>> {
-    if !prunes_right_input(join) {
+    if !prunes_right_input(join) || !right_input_evaluates_totally(&join.right) {
         return Ok(None);
     }
     let mut predicate: Option<Expr> = None;
@@ -119,6 +122,9 @@ fn timestamp_type(schema: &DFSchema, column: &Column) -> Option<DataType> {
 /// Column pairs `(right, left)` where the join condition implies
 /// `right <= left`, so an upper bound of `left` also bounds `right`.
 fn right_bounded_columns(join: &Join) -> Vec<(Column, Column)> {
+    if !join_condition_is_total(join) {
+        return Vec::new();
+    }
     let mut pairs = Vec::new();
     for (left, right) in &join.on {
         if let Some(pair) = right_bounded_pair(join, left, Operator::Eq, right) {
@@ -168,16 +174,86 @@ fn right_bounded_pair(
     }
 }
 
+/// The join condition is only evaluated for the pairs that pruning keeps, so a
+/// sibling that can fail — `10 / (t.value - d.value) > 0`, a cast, `random()` —
+/// rejects the inference.
+fn join_condition_is_total(join: &Join) -> bool {
+    join.on
+        .iter()
+        .all(|(left, right)| is_key_operand(left) && is_key_operand(right))
+        && join.filter.as_ref().is_none_or(|filter| {
+            split_conjunction(filter)
+                .into_iter()
+                .all(is_total_expression)
+        })
+}
+
+fn is_key_operand(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(_) | Expr::Literal(..))
+}
+
+/// Pruned right rows are never computed, so nothing below the inserted filter
+/// may be able to fail.
+fn right_input_evaluates_totally(plan: &LogicalPlan) -> bool {
+    plan.expressions().iter().all(is_total_expression)
+        && plan.inputs().into_iter().all(right_input_evaluates_totally)
+}
+
+fn is_total_expression(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal(..) | Expr::Placeholder(_) => true,
+        Expr::Alias(alias) => is_total_expression(&alias.expr),
+        Expr::Not(inner) => is_total_expression(inner),
+        Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsNotUnknown(inner) => is_total_expression(inner),
+        Expr::BinaryExpr(binary) => {
+            matches!(
+                binary.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+                    | Operator::And
+                    | Operator::Or
+            ) && is_total_expression(&binary.left)
+                && is_total_expression(&binary.right)
+        }
+        _ => false,
+    }
+}
+
 fn upper_bound(plan: &LogicalPlan, column: &Column) -> Result<Option<ScalarValue>> {
     let mut bounds = Vec::new();
-    collect_upper_bounds(plan, column, &mut bounds)?;
+    collect_upper_bounds(plan, column, ScanFilters::EnforcedOnly, &mut bounds)?;
     Ok(bounds.pop())
 }
 
 fn has_upper_bound(plan: &LogicalPlan, column: &Column, expected: &ScalarValue) -> Result<bool> {
     let mut bounds = Vec::new();
-    collect_upper_bounds(plan, column, &mut bounds)?;
+    collect_upper_bounds(plan, column, ScanFilters::Advertised, &mut bounds)?;
     Ok(bounds.iter().any(|bound| bound == expected))
+}
+
+/// Whether `TableScan.filters` can be read as bounds on the rows a scan emits.
+#[derive(Clone, Copy)]
+enum ScanFilters {
+    /// Only filters the provider reports as `Exact` are enforced by the scan.
+    /// An `Inexact` filter is a pruning hint: the scan may still emit rows that
+    /// violate it, and only the `Filter` above the scan bounds those.
+    EnforcedOnly,
+    /// A filter the scan already carries covers the bound, so inferring it a
+    /// second time is redundant even though the provider does not enforce it.
+    Advertised,
 }
 
 /// Collects the upper bounds that `plan` enforces on every row it emits.
@@ -188,22 +264,23 @@ fn has_upper_bound(plan: &LogicalPlan, column: &Column, expected: &ScalarValue) 
 fn collect_upper_bounds(
     plan: &LogicalPlan,
     column: &Column,
+    scan_filters: ScanFilters,
     bounds: &mut Vec<ScalarValue>,
 ) -> Result<()> {
     let schema = plan.schema();
     match plan {
         LogicalPlan::Filter(filter) => {
             collect_conjunct_bounds(&filter.predicate, schema, column, bounds);
-            collect_upper_bounds(&filter.input, column, bounds)
+            collect_upper_bounds(&filter.input, column, scan_filters, bounds)
         }
         LogicalPlan::TableScan(scan) => {
-            for predicate in &scan.filters {
+            for predicate in scan_bounds(scan, scan_filters) {
                 collect_conjunct_bounds(predicate, schema, column, bounds);
             }
             Ok(())
         }
         LogicalPlan::SubqueryAlias(alias) => match input_column(schema, column, &alias.input) {
-            Some(inner) => collect_upper_bounds(&alias.input, &inner, bounds),
+            Some(inner) => collect_upper_bounds(&alias.input, &inner, scan_filters, bounds),
             None => Ok(()),
         },
         LogicalPlan::Projection(projection) => {
@@ -215,16 +292,37 @@ fn collect_upper_bounds(
                 expr => expr,
             };
             match expr {
-                Expr::Column(inner) => collect_upper_bounds(&projection.input, inner, bounds),
+                Expr::Column(inner) => {
+                    collect_upper_bounds(&projection.input, inner, scan_filters, bounds)
+                }
                 _ => Ok(()),
             }
         }
         LogicalPlan::Join(join) => match preserved_input(join, column) {
-            Some(input) => collect_upper_bounds(input, column, bounds),
+            Some(input) => collect_upper_bounds(input, column, scan_filters, bounds),
             None => Ok(()),
         },
         _ => Ok(()),
     }
+}
+
+fn scan_bounds(scan: &TableScan, scan_filters: ScanFilters) -> Vec<&Expr> {
+    if matches!(scan_filters, ScanFilters::Advertised) {
+        return scan.filters.iter().collect();
+    }
+    // The provider is the only authority on whether it enforces a filter it
+    // accepted, and it answers per filter list, in order.
+    let filters: Vec<&Expr> = scan.filters.iter().collect();
+    let Ok(pushdown) = scan.source.supports_filters_pushdown(&filters) else {
+        return Vec::new();
+    };
+    filters
+        .into_iter()
+        .zip(pushdown)
+        .filter_map(|(filter, pushdown)| {
+            matches!(pushdown, TableProviderFilterPushDown::Exact).then_some(filter)
+        })
+        .collect()
 }
 
 /// Input whose rows reach the join output with `column` unchanged.
@@ -305,6 +403,7 @@ mod tests {
     #[derive(Debug)]
     struct PushdownTable {
         inner: Arc<MemTable>,
+        pushdown: TableProviderFilterPushDown,
     }
 
     #[async_trait::async_trait]
@@ -321,7 +420,7 @@ mod tests {
             &self,
             filters: &[&Expr],
         ) -> Result<Vec<TableProviderFilterPushDown>> {
-            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+            Ok(vec![self.pushdown; filters.len()])
         }
 
         async fn scan(
@@ -361,6 +460,14 @@ mod tests {
     }
 
     fn provider(ts_type: DataType, hosts: &[&str]) -> Arc<dyn TableProvider> {
+        provider_with_pushdown(ts_type, hosts, TableProviderFilterPushDown::Inexact)
+    }
+
+    fn provider_with_pushdown(
+        ts_type: DataType,
+        hosts: &[&str],
+        pushdown: TableProviderFilterPushDown,
+    ) -> Arc<dyn TableProvider> {
         let schema = table_schema(ts_type.clone());
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -372,7 +479,7 @@ mod tests {
         )
         .unwrap();
         let inner = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
-        Arc::new(PushdownTable { inner })
+        Arc::new(PushdownTable { inner, pushdown })
     }
 
     fn context() -> SessionContext {
@@ -387,17 +494,43 @@ mod tests {
         ts_column("hist_t.ts").lt_eq(lit(timestamp(SEED)))
     }
 
+    fn bin(left: Expr, op: Operator, right: Expr) -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+    }
+
     fn scan(name: &str, ts_type: DataType) -> LogicalPlan {
-        // `hist_h` never matches the probe, so the anti join keeps its rows.
-        let hosts: &[&str] = if name == "hist_h" {
+        LogicalPlanBuilder::scan(
+            name,
+            provider_as_source(provider(ts_type, hosts(name))),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+
+    // `hist_h` never matches the probe, so the anti join keeps its rows.
+    fn hosts(name: &str) -> &'static [&'static str] {
+        if name == "hist_h" {
             &["x", "y", "x"]
         } else {
             &["a", "b", "a"]
-        };
-        LogicalPlanBuilder::scan(name, provider_as_source(provider(ts_type, hosts)), None)
-            .unwrap()
-            .build()
-            .unwrap()
+        }
+    }
+
+    fn scan_with_pushdown(name: &str, pushdown: TableProviderFilterPushDown) -> LogicalPlan {
+        LogicalPlanBuilder::scan(
+            name,
+            provider_as_source(provider_with_pushdown(
+                timestamp_type(),
+                hosts(name),
+                pushdown,
+            )),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     fn aliased(name: &str, alias: &str) -> LogicalPlan {
@@ -816,6 +949,148 @@ mod tests {
             unreachable!()
         };
         join.null_aware = true;
+        assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    #[test]
+    fn inexact_scan_filter_is_not_a_bound() {
+        // `scan_with_filters` keeps the predicate only as an `Inexact` hint, so
+        // the probe may still emit `t.ts = 500` and match `h.ts = 500`.
+        let probe = LogicalPlanBuilder::scan_with_filters(
+            "hist_t",
+            provider_as_source(provider(timestamp_type(), hosts("hist_t"))),
+            None,
+            vec![seed()],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let plan = join(
+            probe,
+            aliased("hist_d", "d"),
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
+        assert_eq!(vec![seed()], scan_filters(&plan, "hist_t"));
+        assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    #[test]
+    fn exact_scan_filter_is_a_bound() {
+        let probe = LogicalPlanBuilder::scan_with_filters(
+            "hist_t",
+            provider_as_source(provider_with_pushdown(
+                timestamp_type(),
+                hosts("hist_t"),
+                TableProviderFilterPushDown::Exact,
+            )),
+            None,
+            vec![seed()],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let right = LogicalPlanBuilder::from(scan_with_pushdown(
+            "hist_d",
+            TableProviderFilterPushDown::Exact,
+        ))
+        .alias(TableReference::bare("d"))
+        .unwrap()
+        .build()
+        .unwrap();
+        let plan = join(
+            probe,
+            right,
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
+        let optimized = optimize(plan);
+        assert_eq!(bound("d.ts"), bound_on_right_input(&optimized));
+
+        // `Exact` lets `PushDownFilter` drop the enforcing filter, so the scan
+        // filter itself has to stop the rule from inferring the bound again.
+        let pushed = optimize_with_pushdown(optimized);
+        assert!(
+            scan_filters(&pushed, "hist_d").contains(&bound("hist_d.ts")),
+            "{pushed}"
+        );
+        assert_eq!(pushed, optimize_with_pushdown(pushed.clone()));
+    }
+
+    #[test]
+    fn fallible_join_condition_sibling_blocks_pruning() {
+        let division = bin(
+            bin(
+                lit(10_i64),
+                Operator::Divide,
+                bin(
+                    ts_column("hist_t.value"),
+                    Operator::Minus,
+                    ts_column("d.value"),
+                ),
+            ),
+            Operator::Gt,
+            lit(0_i64),
+        );
+        let plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            aliased("hist_d", "d"),
+            JoinType::Inner,
+            vec![
+                ts_column("hist_t.host").eq(ts_column("d.host")),
+                division,
+                ts_column("d.ts").lt_eq(ts_column("hist_t.ts")),
+            ],
+        );
+        let LogicalPlan::Join(join) = &plan else {
+            unreachable!()
+        };
+        assert!(
+            join.filter.is_some(),
+            "expected the division sibling in the join filter:\n{plan}"
+        );
+        assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    #[test]
+    fn fallible_join_key_blocks_pruning() {
+        let mut plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            aliased("hist_d", "d"),
+            JoinType::Inner,
+            vec![
+                ts_column("hist_t.host").eq(ts_column("d.host")),
+                ts_column("d.ts").lt_eq(ts_column("hist_t.ts")),
+            ],
+        );
+        let LogicalPlan::Join(join) = &mut plan else {
+            unreachable!()
+        };
+        join.on = vec![(
+            datafusion_expr::cast(ts_column("d.value"), DataType::Utf8),
+            datafusion_expr::cast(ts_column("hist_t.value"), DataType::Utf8),
+        )];
+        assert_eq!(plan, optimize(plan.clone()));
+    }
+
+    #[test]
+    fn fallible_right_input_blocks_pruning() {
+        let right = LogicalPlanBuilder::from(scan("hist_d", timestamp_type()))
+            .project(vec![
+                ts_column("hist_d.ts"),
+                bin(ts_column("hist_d.value"), Operator::Divide, lit(0_i64)).alias("ratio"),
+            ])
+            .unwrap()
+            .alias(TableReference::bare("d"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = join(
+            filter(scan("hist_t", timestamp_type()), seed()),
+            right,
+            JoinType::Inner,
+            vec![ts_column("d.ts").lt_eq(ts_column("hist_t.ts"))],
+        );
         assert_eq!(plan, optimize(plan.clone()));
     }
 }
