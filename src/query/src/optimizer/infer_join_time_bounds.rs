@@ -595,8 +595,8 @@ mod tests {
 
     fn optimize_with_pushdown(plan: LogicalPlan) -> LogicalPlan {
         Optimizer::with_rules(vec![
-            Arc::new(InferJoinTimeBoundsRule),
             Arc::new(PushDownFilter::new()),
+            Arc::new(InferJoinTimeBoundsRule),
         ])
         .optimize(plan, &OptimizerContext::new(), |_, _| {})
         .unwrap()
