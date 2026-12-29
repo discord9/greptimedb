@@ -836,9 +836,85 @@ Additional SQL optimizer cases:
   then the plan assertion, instead of measuring the frontend join twice. The
   volatile build side of the rewrite, which this case cannot observe with one
   probe region, is covered by `tests/cases/distributed/explain/dist_join.sql`.
+- `sql_join_dist_matrix`: a same-opt-in-across-versions matrix of two inner build
+  sizes, a left join with unmatched rows, `EXISTS` / `NOT EXISTS`, grouped AVG,
+  and bounded TopK after a join. See the details below.
 
 These cases are not part of the routine default case group; run them by path, for
 example `--cases tests/perf/query_cases/sql_join_dist_broadcast/case.toml`.
+
+### Distributed join matrix
+
+`sql_join_dist_matrix` compares base and candidate with
+`SET experimental_dist_join = true` on **both** targets, including validation,
+plan checks and timed requests. Use a base that supports the setting, such as
+`5988f4e`; a target without it fails instead of silently ignoring it. Both
+versions wait for non-zero leader SST statistics for all tables. The scenario
+uses one region per table: it exercises the distributed boundary but does not
+measure per-probe-region fanout or prove that one materialization is shared
+across multiple probe regions.
+
+The fact table has 16 x 8192 rows, cycling 4096 hosts 32 times. Two **physical**
+dimension tables have 256 and 3072 rows, respectively, each with distinct
+`host0` ... `hostN-1` keys; zone cycles modulo 4. Physical tables make the
+build-size comparison meaningful to the current heuristic: it uses reported
+whole-table SST bytes, not post-filter cardinality. With one probe region it
+requires `build_bytes < fact_bytes`, and rejects build tables above 64 MiB. The
+fact layout is deliberately much larger than either dimension, but the actual
+SST byte ratios and plan eligibility must be verified by the run. Both inner
+queries, the left join, the grouped AVG and the TopK require a candidate
+`MaterializeExec` in the untimed stage-0 plan. This asserts materialized join
+selection, **not** a particular join algorithm beyond it. The base is not plan
+asserted, so inspect its `EXPLAIN ANALYZE` separately when the base plan matters.
+
+On `5988f4e`, SEMI/ANTI joins are not eligible for the materialized rewrite;
+their `EXISTS` / `NOT EXISTS` queries intentionally have no plan assertion.
+Likewise, `MaterializeExec` on the grouped AVG or TopK query asserts only the
+join: it does not assert a remote partial AVG state or a region-local TopK above
+the join. Those operators remain frontend work at this baseline; a future
+implementation needs an appropriate plan-level check before claiming otherwise.
+The grouped query has an additional `COUNT` and groups by zone, so it cannot be
+removed by the separate opt-in factorized single-payload aggregate rewrite.
+
+The expected results below follow from the fixture's round-robin logical row
+order; floating-point AVGs are approximate. For *each* target, inspect every
+measurement sample's `response.output[].records.rows` in
+`<work-dir>/sql_join_dist_matrix/query-regression-report.json`. The runner gates
+request/plan success and the 50% latency regression thresholds, **not** these
+values or base-versus-candidate result equality. Compare results explicitly;
+results and latencies have not been measured just by defining the case.
+
+| Query | Expected result |
+| --- | --- |
+| `inner_small_build` | `joined_rows = 8192` |
+| `inner_large_build` | `joined_rows = 98304` |
+| `left_unmatched` | `probe_rows = 131072`, `matched_rows = 98304`, `unmatched_rows = 32768` |
+| `semi_exists` | `matched_rows = 98304` |
+| `anti_not_exists` | `unmatched_rows = 32768` |
+| `grouped_avg_after_join` | Four rows ordered `zone0` ... `zone3`, each with `joined_rows = 24576`; scores approximately `1880.699182678`, `1880.699181580`, `1880.699181580`, `1880.699182678`, respectively. Use a floating-point tolerance. |
+| `topk_after_join` | 20 rows with unique `f.ts`, descending one second at a time from `2024-01-02 12:07:27 UTC` through `12:07:08 UTC`. Their hosts are `host3071` down to `host3052`, with zones given by host number modulo 4. |
+
+Use the existing local lifecycle command with prebuilt binaries, substituting the
+matrix path and desired base/candidate `greptime` binaries:
+
+```bash
+uv run --no-project python .github/scripts/query-regression-run.py \
+  --candidate-src "$PWD" --base-src "$PWD" \
+  --summary-script "$PWD/.github/scripts/query-regression-summary.py" \
+  --summary-output /tmp/query-regression-summary.md \
+  --github-output /tmp/query-regression-status \
+  --cases tests/perf/query_cases/sql_join_dist_matrix/case.toml \
+  --base-bin /path/to/base/greptime \
+  --candidate-bin /path/to/candidate/greptime \
+  --fixture-generator /path/to/query_perf_fixture \
+  --runner /path/to/query_regression_runner \
+  --work-dir /tmp/query-regression-work
+```
+
+Check the last `status=` line appended to `/tmp/query-regression-status` (0 for
+success) and the JSON report. The wrapper can exit zero even on case failure.
+The `case` input of the manual Query Regression workflow also accepts this path.
+The matrix is opt-in and is not added to any default case group.
 
 ### Precompiled query-regression helpers
 

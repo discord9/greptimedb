@@ -1,0 +1,212 @@
+# Compare versions with the same distributed-join opt-in, not opt-in vs opt-out.
+[case]
+name = "sql_join_dist_matrix"
+description = "Distributed join build sizes, outer and semi/anti joins, aggregation, and TopK"
+
+[scenario]
+kind = "direct_readable_sst"
+seed = 1005
+require_region_statistics = true
+
+# Round-robin generation gives each of 4096 hosts 32 fact rows.
+[[scenario.tables]]
+database = "public"
+name = "sql_join_matrix_fact"
+engine = "mito"
+append_mode = true
+sst_format = "flat"
+primary_key = ["host"]
+time_index = "ts"
+sst_count = 16
+rows_per_sst = 8192
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 4096, prefix = "host" }
+
+[[scenario.tables.columns]]
+name = "value"
+type = "DOUBLE"
+semantic = "field"
+distribution = { kind = "deterministic_wave", min = 1.0, max = 500.0 }
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+
+# Separate physical dimensions matter: the heuristic prices the entire table,
+# not the number of rows remaining after a filter.
+[[scenario.tables]]
+database = "public"
+name = "sql_join_matrix_dim_small"
+engine = "mito"
+append_mode = true
+sst_format = "flat"
+primary_key = ["host", "zone"]
+time_index = "ts"
+sst_count = 1
+rows_per_sst = 256
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 4096, prefix = "host" }
+
+[[scenario.tables.columns]]
+name = "zone"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 4, prefix = "zone" }
+
+[[scenario.tables.columns]]
+name = "weight"
+type = "DOUBLE"
+semantic = "field"
+distribution = { kind = "deterministic_wave", min = 0.1, max = 10.0 }
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+
+[[scenario.tables]]
+database = "public"
+name = "sql_join_matrix_dim_large"
+engine = "mito"
+append_mode = true
+sst_format = "flat"
+primary_key = ["host", "zone"]
+time_index = "ts"
+sst_count = 1
+rows_per_sst = 3072
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 4096, prefix = "host" }
+
+[[scenario.tables.columns]]
+name = "zone"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 4, prefix = "zone" }
+
+[[scenario.tables.columns]]
+name = "weight"
+type = "DOUBLE"
+semantic = "field"
+distribution = { kind = "deterministic_wave", min = 0.1, max = 10.0 }
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+
+[scenario.layout]
+regions = 1
+sst_count = 16
+rows_per_sst = 8192
+row_group_size = 1024
+series_count = 4096
+start_unix_nanos = 1704067200000000000
+step_nanos = 1000000000
+time_range_layout = "non_overlapping_per_sst"
+series_layout = "round_robin"
+
+[[scenario.queries]]
+name = "inner_small_build"
+kind = "sql"
+query = "SELECT count(*) AS joined_rows FROM sql_join_matrix_fact f JOIN sql_join_matrix_dim_small d ON f.host = d.host"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+candidate_require_plan_contains = ["MaterializeExec"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+[[scenario.queries]]
+name = "inner_large_build"
+kind = "sql"
+query = "SELECT count(*) AS joined_rows FROM sql_join_matrix_fact f JOIN sql_join_matrix_dim_large d ON f.host = d.host"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+candidate_require_plan_contains = ["MaterializeExec"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+[[scenario.queries]]
+name = "left_unmatched"
+kind = "sql"
+query = "SELECT count(*) AS probe_rows, count(d.host) AS matched_rows, count(CASE WHEN d.host IS NULL THEN 1 END) AS unmatched_rows FROM sql_join_matrix_fact f LEFT JOIN sql_join_matrix_dim_large d ON f.host = d.host"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+candidate_require_plan_contains = ["MaterializeExec"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+# SEMI and ANTI are valid queries on main but are not broadcast-rewritten yet.
+[[scenario.queries]]
+name = "semi_exists"
+kind = "sql"
+query = "SELECT count(*) AS matched_rows FROM sql_join_matrix_fact f WHERE EXISTS (SELECT 1 FROM sql_join_matrix_dim_large d WHERE d.host = f.host)"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+[[scenario.queries]]
+name = "anti_not_exists"
+kind = "sql"
+query = "SELECT count(*) AS unmatched_rows FROM sql_join_matrix_fact f WHERE NOT EXISTS (SELECT 1 FROM sql_join_matrix_dim_large d WHERE d.host = f.host)"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+# COUNT keeps the grouped AVG non-vacuous and excludes the separate opt-in
+# factorized single-payload aggregate rewrite.
+[[scenario.queries]]
+name = "grouped_avg_after_join"
+kind = "sql"
+query = "SELECT d.zone, count(*) AS joined_rows, avg(f.value * d.weight) AS score FROM sql_join_matrix_fact f JOIN sql_join_matrix_dim_large d ON f.host = d.host GROUP BY d.zone ORDER BY d.zone"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+candidate_require_plan_contains = ["MaterializeExec"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
+
+# Round-robin gives every fact row a unique timestamp: this is a total order.
+[[scenario.queries]]
+name = "topk_after_join"
+kind = "sql"
+query = "SELECT f.ts, f.host, f.value, d.zone FROM sql_join_matrix_fact f JOIN sql_join_matrix_dim_large d ON f.host = d.host ORDER BY f.ts DESC LIMIT 20"
+base_session_sql = ["SET experimental_dist_join = true"]
+candidate_session_sql = ["SET experimental_dist_join = true"]
+candidate_require_plan_contains = ["MaterializeExec"]
+warmup = 1
+iterations = 3
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50
