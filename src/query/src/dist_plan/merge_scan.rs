@@ -1614,8 +1614,14 @@ impl ExecutionPlan for MergeScanExec {
         drop(captured_remote_dyn_filters);
         let new_self = Arc::new(self.clone());
 
+        // Pre pushdown can remove a semantic FilterExec. Remote snapshots may be
+        // weakened or omitted, so keep its predicate even when capture succeeded.
+        let mut filters = remote_dyn_filter_pushdown.pushed_down;
+        if phase == FilterPushdownPhase::Pre {
+            filters.fill(PushedDown::No);
+        }
         Ok(FilterPushdownPropagation {
-            filters: remote_dyn_filter_pushdown.pushed_down,
+            filters,
             updated_node: Some(new_self),
         })
     }

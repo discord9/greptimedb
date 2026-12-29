@@ -332,14 +332,12 @@ fn validate_initial_registrations_for_pushdown(
 }
 
 fn attach_initial_snapshot(
-    initial_registration: InitialDynFilterReg,
+    mut registration: InitialDynFilterReg,
     alive_dyn_filter: &DynamicFilterPhysicalExpr,
 ) -> InitialDynFilterReg {
-    let Some(initial_snapshot) = initial_snapshot(alive_dyn_filter) else {
-        return initial_registration;
-    };
-
-    initial_registration.with_initial_snapshot(initial_snapshot)
+    // A failed refresh must clear the old predicate, which may now be too narrow.
+    registration.initial_snapshot = initial_snapshot(alive_dyn_filter);
+    registration
 }
 
 /// Initial snapshot of a captured filter, or `None` when regions must not be filtered yet.
@@ -362,6 +360,11 @@ fn initial_snapshot(
             return None;
         }
     };
+
+    // Leave a racing generation to live fanout rather than mislabel its payload.
+    if generation != alive_dyn_filter.snapshot_generation() {
+        return None;
+    }
 
     let payload = match DynFilterPayload::from_datafusion_expr(
         &current,
@@ -412,6 +415,7 @@ fn build_initial_dyn_filter_regs_for_region(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn query_context_with_initial_dyn_filter_regs(
     query_ctx: &QueryContextRef,
     region_id: RegionId,
@@ -423,10 +427,10 @@ pub(crate) fn query_context_with_initial_dyn_filter_regs(
 
 pub(crate) fn query_context_with_refreshed_initial_dyn_filter_regs(
     query_ctx: &QueryContextRef,
-    _region_id: RegionId,
+    region_id: RegionId,
     captured_dyn_filters: &[CapturedDynFilter],
 ) -> QueryContext {
-    let refreshed = InitialDynFilterRegs::new(
+    let mut refreshed = InitialDynFilterRegs::new(
         captured_dyn_filters
             .iter()
             .map(|captured| {
@@ -440,11 +444,14 @@ pub(crate) fn query_context_with_refreshed_initial_dyn_filter_regs(
     let serialized = match serialize_initial_dyn_filter_regs(&refreshed) {
         Ok(serialized) => serialized,
         Err(error) => {
-            common_telemetry::warn!(error; "Failed to refresh remote dynamic filter initial registrations; using optimization-time snapshots");
-            return query_context_with_initial_dyn_filter_regs(
-                query_ctx,
-                _region_id,
-                captured_dyn_filters,
+            // The combined payload can exceed the budget even when each snapshot fits.
+            // Keep the subscriptions, but never replay optimization-time predicates.
+            common_telemetry::warn!(error; "Retrying remote dynamic filter registration without snapshots for region {}", region_id);
+            for reg in &mut refreshed.regs {
+                reg.initial_snapshot = None;
+            }
+            return query_context_with_initial_dyn_filter_regs_value(
+                query_ctx, region_id, &refreshed,
             );
         }
     };
