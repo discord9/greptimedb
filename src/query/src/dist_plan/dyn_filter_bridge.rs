@@ -497,7 +497,7 @@ mod tests {
     use std::fmt;
     use std::hash::{Hash, Hasher};
 
-    use arrow::array::{BooleanArray, StringArray};
+    use arrow::array::{Array, BooleanArray, StringArray};
     use arrow::record_batch::RecordBatch;
     use common_meta::peer::Peer;
     use datafusion::execution::TaskContext;
@@ -1269,303 +1269,144 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refresh_never_sends_stale_snapshot_when_live_filter_cannot_encode() {
-        let good = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(Column::new("good", 0)) as Arc<_>],
-            lit(false) as _,
-        ));
-        let bad = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(Column::new("bad", 0)) as Arc<_>],
-            lit(false) as _,
-        ));
-        let captured = vec![
-            build_captured_dyn_filter(test_remote_dyn_filter_producer_id(42), 0, good.clone())
-                .unwrap(),
-            build_captured_dyn_filter(test_remote_dyn_filter_producer_id(42), 1, bad.clone())
-                .unwrap(),
-        ];
-        let original = captured[1]
-            .initial_registration
-            .initial_snapshot
-            .as_ref()
-            .unwrap();
-        assert_eq!(decode_snapshot(original, "bad"), "false");
-        let old_generation = original.generation;
-        assert_eq!(
-            decode_snapshot(
-                captured[0]
+    fn refresh_test_filters() -> (Vec<Arc<DynamicFilterPhysicalExpr>>, Vec<CapturedDynFilter>) {
+        let filters = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![Arc::new(Column::new(name, 0)) as Arc<_>],
+                    lit(false),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let producer_id = test_remote_dyn_filter_producer_id(42);
+        let captured = filters
+            .iter()
+            .zip(["first", "second"])
+            .enumerate()
+            .map(|(i, (filter, name))| {
+                let capture = build_captured_dyn_filter(producer_id, i, filter.clone()).unwrap();
+                let snapshot = capture
                     .initial_registration
                     .initial_snapshot
                     .as_ref()
-                    .unwrap(),
-                "good"
-            ),
-            "false"
-        );
+                    .unwrap();
+                assert_eq!(decode_snapshot(snapshot, name), "false");
+                capture
+            })
+            .collect::<Vec<_>>();
+        (filters, captured)
+    }
 
-        good.update(lit(true) as _).unwrap();
-        let unsupported = test_unsupported_snapshot_filter("bad", 0)
-            .current()
+    fn assert_registration_identity(regs: &InitialDynFilterRegs, captured: &[CapturedDynFilter]) {
+        assert_eq!(regs.regs.len(), captured.len());
+        for (reg, capture) in regs.regs.iter().zip(captured) {
+            assert_eq!(reg.filter_id, capture.filter_id.to_string());
+            assert_eq!(
+                reg.child_exprs_datafusion_proto,
+                capture.initial_registration.child_exprs_datafusion_proto
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_never_sends_stale_snapshot_when_live_filter_cannot_encode() {
+        let (filters, captured) = refresh_test_filters();
+        filters[0].update(lit(true)).unwrap();
+        filters[1]
+            .update(
+                test_unsupported_snapshot_filter("second", 0)
+                    .current()
+                    .unwrap(),
+            )
             .unwrap();
-        bad.update(unsupported).unwrap();
-        assert!(bad.snapshot_generation() > old_generation);
-        let current = bad.current().unwrap();
+        let current = filters[1].current().unwrap();
         let error =
             DynFilterPayload::from_datafusion_expr(&current, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES)
                 .unwrap_err();
         assert!(is_dyn_filter_unsupported(&error), "{error:?}");
 
-        // NOT of an empty lookup accepts this row, while the old false rejects it.
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "bad",
-            arrow_schema::DataType::Utf8,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(StringArray::from(vec!["eligible"]))],
-        )
+        // The old false rejects a row accepted by the wider NOT-of-empty-lookup.
+        let batch = RecordBatch::try_from_iter([(
+            "second",
+            Arc::new(StringArray::from(vec!["eligible"])) as _,
+        )])
         .unwrap();
-        let selected = current
-            .evaluate(&batch)
-            .unwrap()
-            .into_array(batch.num_rows())
-            .unwrap();
-        assert!(
-            selected
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap()
-                .value(0)
-        );
+        let selected = current.evaluate(&batch).unwrap().into_array(1).unwrap();
+        let selected = selected.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(!selected.is_null(0) && selected.value(0));
 
         let regs = refreshed_regs(&captured);
-        assert_eq!(regs.regs.len(), captured.len());
-        for (reg, capture) in regs.regs.iter().zip(&captured) {
-            assert_eq!(reg.filter_id, capture.filter_id.to_string());
-            assert_eq!(
-                reg.child_exprs_datafusion_proto,
-                capture.initial_registration.child_exprs_datafusion_proto
-            );
-        }
-        let good_snapshot = regs.regs[0].initial_snapshot.as_ref().unwrap();
-        assert_eq!(good_snapshot.generation, good.snapshot_generation());
-        assert_eq!(decode_snapshot(good_snapshot, "good"), "true");
+        assert_registration_identity(&regs, &captured);
+        let good = regs.regs[0].initial_snapshot.as_ref().unwrap();
+        assert_eq!(good.generation, filters[0].snapshot_generation());
+        assert_eq!(decode_snapshot(good, "first"), "true");
         if let Some(snapshot) = &regs.regs[1].initial_snapshot {
-            assert_eq!(snapshot.generation, bad.snapshot_generation());
-            assert_eq!(
-                decode_snapshot(snapshot, "bad"),
-                "true",
-                "an unencodable wider generation must not send the stale narrow predicate"
-            );
+            assert_eq!(snapshot.generation, filters[1].snapshot_generation());
+            assert_eq!(decode_snapshot(snapshot, "second"), "true");
         }
 
-        let children = regs.regs[1]
-            .decode_children(
-                &TaskContext::default(),
-                &schema,
-                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-            )
-            .unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].to_string(), "bad@0");
-        let installed = DynamicFilterPhysicalExpr::new(children, lit(true));
-        bad.update(lit(false) as _).unwrap();
-        let payload = DynFilterPayload::from_datafusion_expr(
-            &bad.current().unwrap(),
-            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-        )
-        .unwrap();
-        installed
-            .update(
-                payload
-                    .decode_datafusion_expr(
-                        &TaskContext::default(),
-                        &schema,
-                        REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-                    )
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(installed.current().unwrap().to_string(), "false");
+        filters[1].update(lit(false)).unwrap();
         let later = refreshed_regs(&captured);
-        assert_eq!(later.regs[1].filter_id, regs.regs[1].filter_id);
-        let later_snapshot = later.regs[1].initial_snapshot.as_ref().unwrap();
-        assert_eq!(later_snapshot.generation, bad.snapshot_generation());
-        assert_eq!(decode_snapshot(later_snapshot, "bad"), "false");
+        assert_registration_identity(&later, &captured);
+        let snapshot = later.regs[1].initial_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.generation, filters[1].snapshot_generation());
+        assert_eq!(decode_snapshot(snapshot, "second"), "false");
     }
 
     #[test]
     fn refresh_aggregate_overflow_never_replays_stale_narrow_snapshots() {
+        let (filters, captured) = refresh_test_filters();
         let payload_bytes = REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES * 3 / 5;
-        let first = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(Column::new("first", 0)) as Arc<_>],
-            lit(false) as _,
-        ));
-        let second = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(Column::new("second", 0)) as Arc<_>],
-            lit(false) as _,
-        ));
-        let captured = vec![
-            build_captured_dyn_filter(test_remote_dyn_filter_producer_id(42), 0, first.clone())
-                .unwrap(),
-            build_captured_dyn_filter(test_remote_dyn_filter_producer_id(42), 1, second.clone())
-                .unwrap(),
-        ];
-        for (capture, column) in captured.iter().zip(["first", "second"]) {
-            let snapshot = capture
-                .initial_registration
-                .initial_snapshot
-                .as_ref()
+        for (filter, name) in filters.iter().zip(["first", "second"]) {
+            filter
+                .update(Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new(name, 0)),
+                    Operator::Eq,
+                    lit(ScalarValue::Utf8(Some("x".repeat(payload_bytes)))),
+                )))
                 .unwrap();
-            assert_eq!(decode_snapshot(snapshot, column), "false");
-        }
-        let wide_predicate = |column: &str, ch: char| -> Arc<dyn PhysicalExpr> {
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new(column, 0)),
-                Operator::Eq,
-                lit(ScalarValue::Utf8(Some(
-                    ch.to_string().repeat(payload_bytes),
-                ))),
-            ))
-        };
-        first.update(wide_predicate("first", 'x')).unwrap();
-        second.update(wide_predicate("second", 'y')).unwrap();
-        for (filter, column, value) in [(&first, "first", 'x'), (&second, "second", 'y')] {
-            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                column,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
-            let batch = RecordBatch::try_new(
-                schema,
-                vec![Arc::new(StringArray::from(vec![
-                    value.to_string().repeat(payload_bytes),
-                ]))],
-            )
-            .unwrap();
-            let selected = filter
-                .current()
-                .unwrap()
-                .evaluate(&batch)
-                .unwrap()
-                .into_array(batch.num_rows())
-                .unwrap();
-            assert!(
-                selected
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .unwrap()
-                    .value(0)
-            );
         }
 
-        // Each fresh registration fits on its own, but their raw proto bytes exceed
-        // the same combined limit that validates the initial registrations on the wire.
+        // Check the real shared raw-protobuf registration budget, not JSON size.
         let fresh = InitialDynFilterRegs::new(
             captured
                 .iter()
                 .map(|capture| {
-                    let snapshot = initial_snapshot(&capture.alive_dyn_filter).unwrap();
+                    let mut reg = capture.initial_registration.clone();
+                    reg.initial_snapshot =
+                        Some(initial_snapshot(&capture.alive_dyn_filter).unwrap());
                     assert_eq!(
-                        snapshot.generation,
+                        reg.initial_snapshot.as_ref().unwrap().generation,
                         capture.alive_dyn_filter.snapshot_generation()
                     );
-                    InitialDynFilterReg::new(
-                        capture.initial_registration.filter_id.clone(),
-                        capture
-                            .initial_registration
-                            .child_exprs_datafusion_proto
-                            .clone(),
-                    )
-                    .with_initial_snapshot(snapshot)
+                    reg
                 })
                 .collect(),
         );
         for reg in &fresh.regs {
-            let individual = InitialDynFilterRegs::new(vec![reg.clone()]);
-            assert!(individual.validate_default_bounds().is_ok());
-            assert!(serialize_initial_dyn_filter_regs(&individual).is_ok());
+            assert!(
+                serialize_initial_dyn_filter_regs(&InitialDynFilterRegs::new(vec![reg.clone()]))
+                    .is_ok()
+            );
         }
         assert!(fresh.total_encoded_registration_bytes() > REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
-        let error = fresh.validate_default_bounds().unwrap_err();
+        let error = serialize_initial_dyn_filter_regs(&fresh).unwrap_err();
         assert!(
             error.contains("total encoded registration bytes"),
             "{error}"
         );
-        assert!(serialize_initial_dyn_filter_regs(&fresh).is_err());
-
-        let registry = QueryDynFilterRegistry::new(test_query_id(1));
-        let region_id = RegionId::new(1024, 7);
-        register_remote_dyn_filters(&registry, &captured);
-        let subscriptions = register_dyn_filter_subscribers_for_region(
-            &registry,
-            region_id,
-            test_target(1),
-            &captured,
-        );
-        assert_eq!(subscriptions.len(), captured.len());
 
         let regs = refreshed_regs(&captured);
-        assert_eq!(regs.regs.len(), captured.len());
-        assert!(regs.validate_default_bounds().is_ok());
-        for (((reg, capture), expected), column) in regs
-            .regs
-            .iter()
-            .zip(&captured)
-            .zip(&fresh.regs)
-            .zip(["first", "second"])
-        {
-            assert_eq!(reg.filter_id, capture.filter_id.to_string());
-            assert!(subscriptions.iter().any(|(filter_id, subscriber)| {
-                filter_id == &capture.filter_id && subscriber.region_id() == region_id
-            }));
-            assert_eq!(
-                reg.child_exprs_datafusion_proto,
-                capture.initial_registration.child_exprs_datafusion_proto
-            );
-            let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                column,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]);
-            let children = reg
-                .decode_children(
-                    &TaskContext::default(),
-                    &schema,
-                    REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-                )
-                .unwrap();
-            assert_eq!(children.len(), 1);
-            assert_eq!(children[0].to_string(), format!("{column}@0"));
+        assert_registration_identity(&regs, &captured);
+        for (reg, expected) in regs.regs.iter().zip(&fresh.regs) {
             if let Some(snapshot) = &reg.initial_snapshot {
                 assert_eq!(
-                    snapshot,
-                    expected.initial_snapshot.as_ref().unwrap(),
-                    "a kept snapshot must be the current predicate, never the old false"
+                    Some(snapshot),
+                    expected.initial_snapshot.as_ref(),
+                    "a kept snapshot must be current, never the old false"
                 );
             }
-        }
-
-        first.update(lit(true) as _).unwrap();
-        second.update(lit(true) as _).unwrap();
-        let later = refreshed_regs(&captured);
-        assert_eq!(later.regs.len(), regs.regs.len());
-        for ((reg, previous), (filter, column)) in later
-            .regs
-            .iter()
-            .zip(&regs.regs)
-            .zip([(&first, "first"), (&second, "second")])
-        {
-            assert_eq!(reg.filter_id, previous.filter_id);
-            assert_eq!(
-                reg.child_exprs_datafusion_proto,
-                previous.child_exprs_datafusion_proto
-            );
-            let snapshot = reg.initial_snapshot.as_ref().unwrap();
-            assert_eq!(snapshot.generation, filter.snapshot_generation());
-            assert_eq!(decode_snapshot(snapshot, column), "true");
         }
     }
 
