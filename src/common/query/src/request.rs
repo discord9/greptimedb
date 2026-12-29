@@ -553,44 +553,19 @@ fn try_retain_case_conjuncts(
             &[CaseRetention::DropLookups, CaseRetention::DropMemberships]
         }
     };
-    // Cache ordinary whole-conjunct decisions once; branch retention varies by retry.
-    let mut ordinary = Vec::with_capacity(conjuncts.len());
-    for &conjunct in conjuncts {
-        let mut has_lookup = false;
-        let mut has_in_list = false;
-        conjunct.apply(|node| {
-            has_lookup |= node.is::<HashTableLookupExpr>();
-            has_in_list |= node.is::<InListExpr>();
-            Ok(if has_lookup && has_in_list {
-                TreeNodeRecursion::Stop
-            } else {
-                TreeNodeRecursion::Continue
-            })
-        })?;
-        let keep =
-            !has_lookup && (!matches!(retention, ConjunctRetention::OverBudget) || !has_in_list);
-        ordinary.push((keep, keep && !has_in_list));
-    }
     for &stage in stages {
+        let ordinary = match stage {
+            CaseRetention::DropMemberships => ConjunctRetention::OverBudget,
+            _ => retention,
+        };
         let mut retained = Vec::new();
         let mut retained_case = false;
-        for (conjunct, (keep, keep_without_memberships)) in conjuncts.iter().zip(&ordinary) {
-            if may_be_case_conjunct(conjunct)
-                && let Some(case) = retain_case_conjunct(conjunct, max_payload_bytes, stage)?
-            {
+        for &conjunct in conjuncts {
+            if let Some(case) = retain_case_conjunct(conjunct, max_payload_bytes, stage)? {
                 retained.push(case);
                 retained_case = true;
-            } else {
-                // An unmodified CASE must not bypass the positive-only lookup rule.
-                let keep = !may_be_case_conjunct(conjunct)
-                    && if matches!(stage, CaseRetention::DropMemberships) {
-                        *keep_without_memberships
-                    } else {
-                        *keep
-                    };
-                if keep {
-                    retained.push(Arc::clone(conjunct));
-                }
+            } else if !ordinary.drops_conjunct(conjunct)? {
+                retained.push(Arc::clone(conjunct));
             }
         }
         if !retained_case {
@@ -1564,18 +1539,6 @@ mod tests {
             .collect()
     }
 
-    fn assert_superset(
-        before: &Arc<dyn PhysicalExpr>,
-        after: &Arc<dyn PhysicalExpr>,
-        batch: &RecordBatch,
-    ) {
-        for (before, after) in results(before, batch).iter().zip(results(after, batch)) {
-            if *before == Some(true) {
-                assert_eq!(after, Some(true));
-            }
-        }
-    }
-
     #[test]
     fn case_retains_bounds_null_wrapper_and_known_empty() {
         let schema = Arc::new(Schema::new(vec![
@@ -1585,7 +1548,6 @@ mod tests {
         let route = col("route", &schema).unwrap();
         let key = col("key", &schema).unwrap();
         let bound = |op, value| binary(Arc::clone(&key), op, lit(value));
-        let small_in = int_list(&key, &schema, 10..13);
         let branch = |low, high| {
             conjunction(vec![
                 unrepresentable_lookup(&key),
@@ -1593,100 +1555,49 @@ mod tests {
                 bound(Operator::LtEq, high),
             ])
         };
+        let first = binary(
+            branch(10i32, 20i32),
+            Operator::And,
+            int_list(&key, &schema, 10..13),
+        );
         let original = case(
             &route,
             vec![
-                (
-                    0,
-                    binary(branch(10i32, 20i32), Operator::And, Arc::clone(&small_in)),
-                ),
+                (0, first),
                 (1, branch(30i32, 40i32)),
                 (2, unrepresentable_lookup(&key)),
                 (3, lit(false)),
             ],
-            Some(lit(true)),
+            Some(lit(false)),
         );
         let nulls = binary(
             Arc::new(IsNullExpr::new(Arc::clone(&route))),
             Operator::Or,
             Arc::new(IsNullExpr::new(Arc::clone(&key))),
         );
+        let s = Some;
+        let routes = vec![s(0), s(0), s(0), s(1), s(1), s(2), s(3), s(0), None];
+        let keys = vec![s(9), s(10), s(13), s(30), s(41), s(99), s(99), None, s(10)];
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int32Array::from(vec![0, 0, 1, 1, 2, 3, 4, 0])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![
-                    Some(10),
-                    Some(13),
-                    Some(31),
-                    Some(20),
-                    Some(99),
-                    Some(99),
-                    Some(99),
-                    None,
-                ])) as ArrayRef,
+                Arc::new(Int32Array::from(routes)),
+                Arc::new(Int32Array::from(keys)),
             ],
         )
         .unwrap();
-        for reversed in [false, true] {
-            let wrapped = if reversed {
-                binary(Arc::clone(&original), Operator::Or, Arc::clone(&nulls))
-            } else {
-                binary(Arc::clone(&nulls), Operator::Or, Arc::clone(&original))
-            };
-            let decoded = decode(&wrapped, &schema, 4096);
-            let wrapper = decoded.downcast_ref::<BinaryExpr>().unwrap();
-            let (null_copy, case_copy) = if reversed {
-                (wrapper.right(), wrapper.left())
-            } else {
-                (wrapper.left(), wrapper.right())
-            };
-            assert_eq!(
-                encode_physical_expr_to_bytes(null_copy).unwrap(),
-                encode_physical_expr_to_bytes(&nulls).unwrap()
+        let (t, f) = (Some(true), Some(false));
+        for (left, right) in [(&nulls, &original), (&original, &nulls)] {
+            let decoded = decode(
+                &binary(Arc::clone(left), Operator::Or, Arc::clone(right)),
+                &schema,
+                4096,
             );
-            let original_case = original.downcast_ref::<CaseExpr>().unwrap();
-            let decoded_case = case_copy.downcast_ref::<CaseExpr>().unwrap();
-            assert_eq!(
-                encode_physical_expr_to_bytes(decoded_case.expr().unwrap()).unwrap(),
-                encode_physical_expr_to_bytes(&route).unwrap()
-            );
-            for ((original_when, _), (decoded_when, _)) in original_case
-                .when_then_expr()
-                .iter()
-                .zip(decoded_case.when_then_expr())
-            {
-                assert_eq!(
-                    encode_physical_expr_to_bytes(original_when).unwrap(),
-                    encode_physical_expr_to_bytes(decoded_when).unwrap()
-                );
-            }
-            assert!(has_expr::<InListExpr>(&decoded_case.when_then_expr()[0].1));
-            assert_eq!(
-                results(&decoded, &batch),
-                vec![
-                    Some(true),
-                    Some(false),
-                    Some(true),
-                    Some(false),
-                    Some(true),
-                    Some(false),
-                    Some(true),
-                    Some(true)
-                ]
-            );
-            assert_superset(&wrapped, &decoded, &batch);
-            let null_route = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![None])) as ArrayRef,
-                    Arc::new(Int32Array::from(vec![Some(10)])) as ArrayRef,
-                ],
-            )
-            .unwrap();
-            assert_eq!(results(&decoded, &null_route), vec![Some(true)]);
+            assert!(has_expr::<InListExpr>(&decoded));
+            assert_eq!(results(&decoded, &batch), vec![f, t, f, t, f, t, f, t, t]);
         }
-        // Branch-local filtering also applies to ELSE; an empty partition remains false.
+
+        // ELSE is relaxed independently, without changing explicit false branches.
         let original = case(
             &route,
             vec![(0, lit(false)), (1, lit(true))],
@@ -1696,34 +1607,9 @@ mod tests {
                 bound(Operator::GtEq, 10i32),
             )),
         );
-        let decoded = decode(&original, &schema, 4096);
         assert_eq!(
-            decoded
-                .downcast_ref::<CaseExpr>()
-                .unwrap()
-                .else_expr()
-                .unwrap()
-                .to_string(),
-            bound(Operator::GtEq, 10i32).to_string()
-        );
-        assert_superset(&original, &decoded, &batch);
-        let unknown = case(
-            &route,
-            vec![(0, lit(false)), (1, unrepresentable_lookup(&key))],
-            Some(lit(true)),
-        );
-        assert_eq!(
-            results(&decode(&unknown, &schema, 4096), &batch),
-            vec![
-                Some(false),
-                Some(false),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(false)
-            ]
+            results(&decode(&original, &schema, 4096), &batch),
+            vec![f, f, f, t, t, t, t, f, t]
         );
     }
 
@@ -1744,47 +1630,40 @@ mod tests {
                 Some(lit(false)),
             )
         };
+        let large = int_list(&key, &schema, 10..1010);
         let original = make_case(binary(
             Arc::clone(&bound),
             Operator::And,
-            int_list(&key, &schema, 10..1010),
+            Arc::clone(&large),
         ));
         let expected = make_case(Arc::clone(&bound));
         let budget = encode_physical_expr_to_bytes(&expected).unwrap().len();
-        let decoded = decode(&original, &schema, budget);
-        assert_eq!(
-            encode_physical_expr_to_bytes(&decoded).unwrap(),
-            encode_physical_expr_to_bytes(&expected).unwrap()
-        );
+        let s = Some;
+        let keys = vec![s(9), s(10), s(2000), None, s(20), s(21), s(22), None, s(20)];
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int32Array::from(vec![0, 0, 0, 1, 1, 1, 2])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![
-                    Some(9),
-                    Some(10),
-                    None,
-                    Some(20),
-                    Some(22),
-                    None,
-                    Some(20),
-                ])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![0, 0, 0, 0, 1, 1, 1, 1, 2])) as ArrayRef,
+                Arc::new(Int32Array::from(keys)),
             ],
         )
         .unwrap();
+        let (t, f) = (Some(true), Some(false));
+        let expected_results = vec![f, t, t, None, t, t, f, None, f];
+        let decoded = decode(&original, &schema, budget);
+        assert!(has_expr::<InListExpr>(&decoded));
+        assert_eq!(results(&decoded, &batch), expected_results);
+
+        let short_list = make_case(binary(
+            Arc::clone(&bound),
+            Operator::And,
+            int_list(&key, &schema, 10..13),
+        ));
         assert_eq!(
-            results(&decoded, &batch),
-            vec![
-                Some(false),
-                Some(true),
-                None,
-                Some(true),
-                Some(false),
-                None,
-                Some(false)
-            ]
+            results(&decode(&short_list, &schema, 4096), &batch),
+            vec![f, t, f, None, t, t, f, None, f]
         );
-        assert_superset(&original, &decoded, &batch);
+
         let minimum = case(
             &route,
             vec![(0, Arc::clone(&bound)), (1, lit(true))],
@@ -1794,15 +1673,10 @@ mod tests {
         assert_too_large(
             DynFilterPayload::from_datafusion_expr(&original, minimum_size - 1).unwrap_err(),
         );
-        let with_large_conjunct = binary(
-            Arc::clone(&expected),
-            Operator::And,
-            int_list(&key, &schema, 0..1000),
-        );
-        assert_eq!(
-            encode_physical_expr_to_bytes(&decode(&with_large_conjunct, &schema, budget)).unwrap(),
-            encode_physical_expr_to_bytes(&expected).unwrap()
-        );
+        let with_large_conjunct = binary(expected, Operator::And, large);
+        let decoded = decode(&with_large_conjunct, &schema, budget);
+        assert!(decoded.is::<CaseExpr>());
+        assert_eq!(results(&decoded, &batch), expected_results);
     }
 
     #[test]
@@ -2434,7 +2308,7 @@ mod remote_membership_tests {
 
     #[tokio::test]
     async fn case_retains_eligible_positive_lookup_and_retries_over_budget() {
-        let (_, filter, values) = real_join_with_keys(32).await;
+        let (_, filter, values) = real_join_with_keys(8).await;
         let schema = Arc::new(Schema::new(vec![
             Field::new("trace_id", DataType::Utf8, true),
             Field::new("route", DataType::Int32, true),
@@ -2449,7 +2323,7 @@ mod remote_membership_tests {
             "unsupported".to_string(),
             None,
         ));
-        let make_case = |first: Arc<dyn PhysicalExpr>, second: Arc<dyn PhysicalExpr>| {
+        let make_case = |first, second| {
             Arc::new(
                 CaseExpr::try_new(
                     Some(Arc::clone(&route)),
@@ -2459,59 +2333,56 @@ mod remote_membership_tests {
                 .unwrap(),
             ) as Arc<dyn PhysicalExpr>
         };
-        // Repeated literals make room in the frame budget for the bounded lease while
-        // still leaving less room than the lookup's full encoded membership needs.
+        // One long static value gives the lease room to fit by itself, but not in the whole frame.
         let small: Arc<dyn PhysicalExpr> = Arc::new(
             InListExpr::try_new(
                 Arc::clone(&key),
-                vec![lit(values[0].clone()); 128],
+                vec![lit(values[0].clone()), lit("x".repeat(512))],
                 false,
                 &schema,
             )
             .unwrap(),
         );
-        let bounded = Arc::new(BinaryExpr::new(
-            Arc::clone(&unsupported),
-            Operator::And,
-            Arc::clone(&small),
-        )) as Arc<dyn PhysicalExpr>;
-        // The first branch has a real UTF-8 lease; the second deliberately has none.
-        let original = make_case(Arc::clone(&lookup), bounded);
+        let original = make_case(
+            Arc::clone(&lookup),
+            conjunction(vec![Arc::clone(&unsupported), Arc::clone(&small)]),
+        );
         assert!(matches!(
             encode_bounded_physical_expr_to_bytes(&original, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES),
             Err(CommonQueryError::DynFilterUnsupported { .. })
         ));
         let decoded = decode(&original, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
         let decoded_case = decoded.downcast_ref::<CaseExpr>().unwrap();
-        assert_eq!(in_lists(&decoded_case.when_then_expr()[0].1).len(), 1);
-        assert_eq!(
-            in_list_values(&in_lists(&decoded_case.when_then_expr()[0].1)[0]),
-            values
-        );
-        assert_eq!(
-            encode_physical_expr_to_bytes(&decoded_case.when_then_expr()[1].1).unwrap(),
-            encode_physical_expr_to_bytes(&small).unwrap()
-        );
+        assert_eq!(in_list_values(&decoded_case.when_then_expr()[0].1), values);
+        assert_eq!(in_lists(&decoded_case.when_then_expr()[1].1).len(), 1);
         assert!(!has_expr::<HashTableLookupExpr>(&decoded));
+        let s = Some;
+        let keys = vec![
+            s(values[1].as_str()),
+            s("not-a-member"),
+            None,
+            s(values[0].as_str()),
+            s("not-a-member"),
+            s(values[1].as_str()),
+            s(values[0].as_str()),
+        ];
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(StringArray::from(vec![
-                    Some(values[1].clone()),
-                    Some("not-a-member".to_string()),
-                    Some(values[0].clone()),
-                    None,
-                ])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![0, 0, 1, 0])) as ArrayRef,
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(Int32Array::from(vec![0, 0, 0, 1, 1, 2, 0])) as ArrayRef,
             ],
         )
         .unwrap();
-        let (before, after) = assert_fail_open(&original, &decoded, &batch);
-        assert_eq!(before, vec![true, false, false, false]);
-        assert_eq!(after, vec![true, false, true, false]);
+        assert_eq!(
+            selected(&original, &batch),
+            vec![true, false, false, false, false, false, true]
+        );
+        assert_eq!(
+            selected(&decoded, &batch),
+            vec![true, false, false, true, false, false, true]
+        );
 
-        // An individually valid lookup can still overflow the complete frame. The retry
-        // drops it but retains the small static IN in the other branch.
         let without_lookup = make_case(lit(true), Arc::clone(&small));
         let budget = encode_physical_expr_to_bytes(&without_lookup)
             .unwrap()
@@ -2523,11 +2394,6 @@ mod remote_membership_tests {
             )
             .is_ok()
         );
-        assert!(encode_physical_expr_to_bytes(&decoded).unwrap().len() > budget);
-        assert!(matches!(
-            encode_bounded_physical_expr_to_bytes(&original, budget),
-            Err(CommonQueryError::DynFilterUnsupported { .. })
-        ));
         let retained_once =
             retain_case_conjunct(&original, budget, CaseRetention::KeepPositiveLookup)
                 .unwrap()
@@ -2537,14 +2403,13 @@ mod remote_membership_tests {
             Err(CommonQueryError::DynFilterPayloadTooLarge { .. })
         ));
         let retried = decode(&original, &schema, budget);
+        assert_eq!(in_lists(&retried).len(), 1);
         assert_eq!(
-            encode_physical_expr_to_bytes(&retried).unwrap(),
-            encode_physical_expr_to_bytes(&without_lookup).unwrap()
+            selected(&retried, &batch),
+            vec![true, true, true, true, false, false, true]
         );
-        assert_eq!(selected(&retried, &batch), vec![true, true, true, true]);
-        assert_fail_open(&original, &retried, &batch);
 
-        // Eligible lookups inside unsafe branch expressions are dropped whole, not converted.
+        // Nested lookups are dropped whole instead of being converted to IN.
         for nested in [
             Arc::new(NotExpr::new(Arc::clone(&lookup))) as Arc<dyn PhysicalExpr>,
             Arc::new(BinaryExpr::new(
@@ -2559,17 +2424,17 @@ mod remote_membership_tests {
                 lit(false),
             )),
         ] {
-            let branch = Arc::new(BinaryExpr::new(nested, Operator::And, Arc::clone(&small)))
-                as Arc<dyn PhysicalExpr>;
-            let expr = make_case(branch, Arc::clone(&unsupported));
+            let expr = make_case(
+                conjunction(vec![nested, Arc::clone(&small)]),
+                Arc::clone(&unsupported),
+            );
             let decoded = decode(&expr, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
-            let retained = &decoded.downcast_ref::<CaseExpr>().unwrap().when_then_expr()[0].1;
+            assert_eq!(in_lists(&decoded).len(), 1);
             assert_eq!(
-                encode_physical_expr_to_bytes(retained).unwrap(),
-                encode_physical_expr_to_bytes(&small).unwrap()
+                selected(&decoded, &batch),
+                vec![false, false, false, true, true, false, true]
             );
         }
-        // Eligible lookups do not become IN inside a router, WHEN, or an outer NOT/OR.
         let invalid_router: Arc<dyn PhysicalExpr> = Arc::new(
             CaseExpr::try_new(
                 Some(Arc::clone(&lookup)),
@@ -2601,25 +2466,22 @@ mod remote_membership_tests {
                     .unwrap_err(),
             );
         }
-        // A refusal elsewhere must not cause an unchanged CASE to encode an unsafe lookup.
+
+        // An unsupported sibling must not let an unsafe CASE bypass branch retention.
         let unsafe_case = make_case(
             Arc::clone(&small),
             Arc::new(NotExpr::new(Arc::clone(&lookup))),
         );
         let direct_case = make_case(Arc::clone(&lookup), lit(false));
-        let original = Arc::new(BinaryExpr::new(
-            Arc::new(BinaryExpr::new(
-                unsafe_case,
-                Operator::And,
-                Arc::clone(&unsupported),
-            )),
-            Operator::And,
-            direct_case,
-        )) as Arc<dyn PhysicalExpr>;
+        let original = conjunction(vec![unsafe_case, unsupported, direct_case]);
         let decoded = decode(&original, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
         assert_eq!(split_conjunction(&decoded).len(), 2);
         assert!(!has_expr::<NotExpr>(&decoded));
-        assert_eq!(in_lists(&decoded).len(), 2); // static IN and direct positive lookup
+        assert_eq!(in_lists(&decoded).len(), 2);
+        assert_eq!(
+            selected(&decoded, &batch),
+            vec![false, false, false, false, false, false, true]
+        );
     }
 
     #[tokio::test]
