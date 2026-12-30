@@ -305,10 +305,28 @@ where
                     return Poll::Ready(Some(Ok(vec![])));
                 }
 
-                let arrow_schema = self
-                    .arrow_schema_override
-                    .clone()
-                    .unwrap_or_else(|| record_batch.schema());
+                let (batch_schema, mut columns, _) = record_batch.into_parts();
+                let arrow_schema = self.arrow_schema_override.clone().unwrap_or(batch_schema);
+                if self.arrow_schema_override.is_some() {
+                    // arrow-pg reads the timezone from the array, not the field. Retag
+                    // the buffers once per batch: casting would shift the stored instant.
+                    for (column, field) in columns.iter_mut().zip(arrow_schema.fields()) {
+                        if let (
+                            DataType::Timestamp(unit, None),
+                            DataType::Timestamp(target, Some(_)),
+                        ) = (column.data_type(), field.data_type())
+                            && unit == target
+                        {
+                            let data = column
+                                .to_data()
+                                .into_builder()
+                                .data_type(field.data_type().clone())
+                                .build()
+                                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+                            *column = arrow::array::make_array(data);
+                        }
+                    }
+                }
                 let pg_schema = self.pg_schema.clone();
                 let schema = self.schema.clone();
                 let mut results = Vec::with_capacity(num_rows);
@@ -319,7 +337,7 @@ where
                         &schema,
                         arrow_schema.as_ref(),
                         &mut self.encoder,
-                        &record_batch,
+                        &columns,
                         i,
                     ) {
                         return Poll::Ready(Some(Err(e)));
@@ -370,10 +388,10 @@ where
         schema: &SchemaRef,
         arrow_schema: &arrow::datatypes::Schema,
         encoder: &mut S,
-        record_batch: &arrow::record_batch::RecordBatch,
+        columns: &[ArrayRef],
         i: usize,
     ) -> PgWireResult<()> {
-        for (j, column) in record_batch.columns().iter().enumerate() {
+        for (j, column) in columns.iter().enumerate() {
             let pg_field = &pg_schema[j];
 
             if column.is_null(i) {
