@@ -365,13 +365,27 @@ mod tests {
             FlowExecutionStat {
                 status: "SUCCEEDED".into(),
                 last_affected_rows: Some(0),
+                last_scan_output_rows: Some(12),
+                last_scan_output_bytes: Some(384),
                 ..Default::default()
             },
         );
         let mut request = build(report);
         let extension = request.extensions.remove(FLOW_EXECUTION_KEY).unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&extension).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&extension).unwrap();
         assert_eq!(json["1"]["last_affected_rows"], 0);
+        assert_eq!(json["1"]["last_scan_output_rows"], 12);
+        assert_eq!(json["1"]["last_scan_output_bytes"], 384);
         assert_eq!(request, legacy);
+
+        // A node reporting execution status before scan costs were added
+        // still supplies a usable summary, not a zero-cost measurement.
+        let old = json["1"].as_object_mut().unwrap();
+        old.remove("last_scan_output_rows");
+        old.remove("last_scan_output_bytes");
+        let stat: FlowExecutionStat = serde_json::from_value(json["1"].take()).unwrap();
+        assert_eq!(stat.last_affected_rows, Some(0));
+        assert_eq!(stat.last_scan_output_rows, None);
+        assert_eq!(stat.last_scan_output_bytes, None);
     }
 }

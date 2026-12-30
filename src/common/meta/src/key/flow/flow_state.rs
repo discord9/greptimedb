@@ -217,6 +217,12 @@ pub struct FlowExecutionStat {
     pub failure_count: u64,
     pub skipped_count: u64,
     pub fallback_count: u64,
+    /// Rows emitted by scan operators, not rows written to the sink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_scan_output_rows: Option<u64>,
+    /// Decoded scan output bytes, not storage or network I/O.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_scan_output_bytes: Option<u64>,
 }
 
 /// The value of flow state size

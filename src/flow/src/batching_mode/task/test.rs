@@ -433,6 +433,121 @@ async fn test_round_summary_marks_scheduled_skip_and_zero_row_success() {
     assert!(stat.last_success_time.is_some());
 }
 
+#[test]
+fn test_terminal_scan_output_metrics_requires_ready_complete_payload() {
+    let ready = output_with_scan_output(Some(12), Some(384));
+    assert_eq!(
+        ScanOutputMetrics {
+            rows: Some(12),
+            bytes: Some(384),
+        },
+        terminal_scan_output_metrics(&ready)
+    );
+
+    // Fields are copied independently; absence of a measure stays `None`.
+    let partial = output_with_scan_output(Some(4), None);
+    assert_eq!(
+        ScanOutputMetrics {
+            rows: Some(4),
+            bytes: None,
+        },
+        terminal_scan_output_metrics(&partial)
+    );
+    let unmeasurable = output_with_scan_output(None, None);
+    assert_eq!(
+        ScanOutputMetrics::default(),
+        terminal_scan_output_metrics(&unmeasurable)
+    );
+
+    // A stream whose terminal payload is attached but not final yet is not
+    // measurable, even if the snapshot already carries scan values.
+    let pending =
+        OutputWithMetrics::from_output(Output::new_with_stream(Box::pin(RecoveryMetricsStream {
+            schema: recovery_timestamp_schema(),
+            batches: vec![],
+            metrics: Some(RecordBatchMetrics {
+                scan_output_rows: Some(9),
+                scan_output_bytes: Some(90),
+                ..Default::default()
+            }),
+            fail: false,
+        })));
+    assert!(!pending.metrics.is_ready());
+    assert_eq!(
+        ScanOutputMetrics::default(),
+        terminal_scan_output_metrics(&pending)
+    );
+}
+
+#[tokio::test]
+async fn test_round_summary_records_terminal_scan_output_only_for_active_round() {
+    let TestTaskParts { task, .. } =
+        new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+            .await;
+
+    // Raw callers outside a round do not affect the task summary.
+    task.record_terminal_scan_output(None, &output_with_scan_output(Some(1), Some(10)));
+    assert!(task.execution_stat().is_none());
+
+    let round = task
+        .state
+        .write()
+        .unwrap()
+        .begin_execution_round(ExecutionTrigger::Manual, None);
+    let active = task.state.read().unwrap().active_round_id();
+    assert!(active.is_some());
+    task.record_terminal_scan_output(active, &output_with_scan_output(Some(12), Some(384)));
+    task.finish_execution_round(
+        round,
+        &ExecuteOnceOutcome {
+            new_query: None,
+            result: Ok(Some((1, Duration::from_millis(1)))),
+        },
+    );
+    let stat = task.execution_stat().unwrap();
+    assert_eq!(Some(12), stat.last_scan_output_rows);
+    assert_eq!(Some(384), stat.last_scan_output_bytes);
+
+    // A skipped round clears the previous round's measurement.
+    let round = task
+        .state
+        .write()
+        .unwrap()
+        .begin_execution_round(ExecutionTrigger::DirtyWindow, None);
+    task.finish_execution_round(
+        round,
+        &ExecuteOnceOutcome {
+            new_query: None,
+            result: Ok(None),
+        },
+    );
+    let stat = task.execution_stat().unwrap();
+    assert_eq!(None, stat.last_scan_output_rows);
+    assert_eq!(None, stat.last_scan_output_bytes);
+
+    // A failed round clears any measurement staged by its query.
+    let round = task
+        .state
+        .write()
+        .unwrap()
+        .begin_execution_round(ExecutionTrigger::Manual, None);
+    let active = task.state.read().unwrap().active_round_id();
+    task.record_terminal_scan_output(active, &output_with_scan_output(Some(5), Some(50)));
+    task.finish_execution_round(
+        round,
+        &ExecuteOnceOutcome {
+            new_query: None,
+            result: Err(Error::Unexpected {
+                reason: "late failure".to_string(),
+                location: snafu::location!(),
+            }),
+        },
+    );
+    let stat = task.execution_stat().unwrap();
+    assert_eq!(None, stat.last_scan_output_rows);
+    assert_eq!(None, stat.last_scan_output_bytes);
+}
+
 #[tokio::test]
 async fn test_delegate_guard_survives_caller_cancellation_until_child_finishes() {
     let TestTaskParts {
@@ -2124,6 +2239,17 @@ fn test_scheduled_loop_arithmetic_near_i64_boundary() {
     // A negative delta (next <= wall_now, violating the caller's guard) is an
     // explicit error instead of a wrapped huge `as u64` sleep.
     assert!(sleep_delta_secs(100, 200).is_err());
+}
+
+fn output_with_scan_output(rows: Option<u64>, bytes: Option<u64>) -> OutputWithMetrics {
+    let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
+    result.metrics.update(Some(RecordBatchMetrics {
+        scan_output_rows: rows,
+        scan_output_bytes: bytes,
+        ..Default::default()
+    }));
+    result.metrics.mark_ready();
+    result
 }
 
 fn output_with_region_watermarks(

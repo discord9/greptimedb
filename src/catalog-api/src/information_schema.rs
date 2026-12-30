@@ -181,6 +181,8 @@ pub mod flow_statistics {
     pub const FAILURE_COUNT: &str = "failure_count";
     pub const SKIPPED_COUNT: &str = "skipped_count";
     pub const FALLBACK_COUNT: &str = "fallback_count";
+    pub const LAST_SCAN_OUTPUT_ROWS: &str = "last_scan_output_rows";
+    pub const LAST_SCAN_OUTPUT_BYTES: &str = "last_scan_output_bytes";
 }
 
 /// Column names of `information_schema.flows`.

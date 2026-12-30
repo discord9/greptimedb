@@ -6074,6 +6074,73 @@ mod tests {
     }
 
     #[test]
+    fn terminal_metrics_collect_merge_scan_sub_stage_scan_output() {
+        use crate::metrics::terminal_recordbatch_metrics_from_plan;
+
+        let regions = vec![RegionId::new(7101, 1), RegionId::new(7101, 2)];
+        let exec = merge_scan_exec_with_plan(
+            regions.clone(),
+            LogicalPlanBuilder::empty(true)
+                .project(vec![lit(1i64).alias("ts")])
+                .unwrap()
+                .build()
+                .unwrap(),
+            1,
+        );
+        {
+            let mut sub_stage_metrics = exec.sub_stage_metrics.lock().unwrap();
+            sub_stage_metrics.insert(
+                regions[0],
+                RecordBatchMetrics {
+                    scan_output_rows: Some(3),
+                    scan_output_bytes: Some(48),
+                    ..Default::default()
+                },
+            );
+            sub_stage_metrics.insert(
+                regions[1],
+                RecordBatchMetrics {
+                    scan_output_rows: Some(4),
+                    scan_output_bytes: Some(64),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let metrics = terminal_recordbatch_metrics_from_plan(Arc::new(exec)).unwrap();
+        assert_eq!(metrics.scan_output_rows, Some(7));
+        assert_eq!(metrics.scan_output_bytes, Some(112));
+    }
+
+    #[test]
+    fn terminal_metrics_mark_missing_merge_scan_sub_stage_scan_output_incomplete() {
+        use crate::metrics::terminal_recordbatch_metrics_from_plan;
+
+        let regions = vec![RegionId::new(7102, 1), RegionId::new(7102, 2)];
+        let exec = merge_scan_exec_with_plan(
+            regions.clone(),
+            LogicalPlanBuilder::empty(true)
+                .project(vec![lit(1i64).alias("ts")])
+                .unwrap()
+                .build()
+                .unwrap(),
+            1,
+        );
+        exec.sub_stage_metrics.lock().unwrap().insert(
+            regions[0],
+            RecordBatchMetrics {
+                scan_output_rows: Some(3),
+                scan_output_bytes: Some(48),
+                ..Default::default()
+            },
+        );
+
+        let metrics = terminal_recordbatch_metrics_from_plan(Arc::new(exec)).unwrap();
+        assert_eq!(metrics.scan_output_rows, None);
+        assert_eq!(metrics.scan_output_bytes, None);
+    }
+
+    #[test]
     fn merge_scan_reports_region_query_load_on_drop() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 

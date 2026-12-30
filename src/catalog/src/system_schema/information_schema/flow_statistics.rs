@@ -17,8 +17,9 @@ use std::sync::{Arc, Weak};
 pub use catalog_api::information_schema::flow_statistics::{
     EXECUTION_COUNT, FAILURE_COUNT, FALLBACK_COUNT, FLOW_ID, FLOW_NAME, LAST_AFFECTED_ROWS,
     LAST_DURATION_MS, LAST_ERROR_CODE, LAST_ERROR_MESSAGE, LAST_ERROR_STAGE, LAST_ERROR_TIME,
-    LAST_EXECUTION_TIME, LAST_FINISH_TIME, LAST_SCHEDULED_TIME, LAST_START_TIME, LAST_SUCCESS_TIME,
-    SKIPPED_COUNT, START_TIME, STATE_SIZE, STATUS, SUCCESS_COUNT, TRIGGER_TYPE, UPTIME_SECONDS,
+    LAST_EXECUTION_TIME, LAST_FINISH_TIME, LAST_SCAN_OUTPUT_BYTES, LAST_SCAN_OUTPUT_ROWS,
+    LAST_SCHEDULED_TIME, LAST_START_TIME, LAST_SUCCESS_TIME, SKIPPED_COUNT, START_TIME, STATE_SIZE,
+    STATUS, SUCCESS_COUNT, TRIGGER_TYPE, UPTIME_SECONDS,
 };
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_STATISTICS_TABLE_ID;
 use common_error::ext::BoxedError;
@@ -122,6 +123,8 @@ impl InformationSchemaFlowStatistics {
                 (FAILURE_COUNT, CDT::uint64_datatype(), true),
                 (SKIPPED_COUNT, CDT::uint64_datatype(), true),
                 (FALLBACK_COUNT, CDT::uint64_datatype(), true),
+                (LAST_SCAN_OUTPUT_ROWS, CDT::uint64_datatype(), true),
+                (LAST_SCAN_OUTPUT_BYTES, CDT::uint64_datatype(), true),
             ]
             .into_iter()
             .map(|(name, ty, nullable)| ColumnSchema::new(name, ty, nullable))
@@ -209,6 +212,8 @@ struct InformationSchemaFlowStatisticsBuilder {
     failure_counts: UInt64VectorBuilder,
     skipped_counts: UInt64VectorBuilder,
     fallback_counts: UInt64VectorBuilder,
+    last_scan_output_rows: UInt64VectorBuilder,
+    last_scan_output_bytes: UInt64VectorBuilder,
 }
 
 impl InformationSchemaFlowStatisticsBuilder {
@@ -247,6 +252,8 @@ impl InformationSchemaFlowStatisticsBuilder {
             failure_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
             skipped_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
             fallback_counts: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            last_scan_output_rows: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
+            last_scan_output_bytes: UInt64VectorBuilder::with_capacity(INIT_CAPACITY),
         }
     }
 
@@ -378,6 +385,10 @@ impl InformationSchemaFlowStatisticsBuilder {
             .push(execution.map(|exec| exec.skipped_count));
         self.fallback_counts
             .push(execution.map(|exec| exec.fallback_count));
+        self.last_scan_output_rows
+            .push(execution.and_then(|exec| exec.last_scan_output_rows));
+        self.last_scan_output_bytes
+            .push(execution.and_then(|exec| exec.last_scan_output_bytes));
     }
 
     fn finish(&mut self) -> Result<RecordBatch> {
@@ -405,6 +416,8 @@ impl InformationSchemaFlowStatisticsBuilder {
             Arc::new(self.failure_counts.finish()),
             Arc::new(self.skipped_counts.finish()),
             Arc::new(self.fallback_counts.finish()),
+            Arc::new(self.last_scan_output_rows.finish()),
+            Arc::new(self.last_scan_output_bytes.finish()),
         ];
         RecordBatch::new(self.schema.clone(), columns).context(CreateRecordBatchSnafu)
     }
@@ -496,6 +509,8 @@ mod tests {
                 failure_count: 1,
                 skipped_count: 2,
                 fallback_count: 3,
+                last_scan_output_rows: None,
+                last_scan_output_bytes: None,
             },
         );
 
@@ -508,9 +523,26 @@ mod tests {
         )
         .builder();
         let predicates = Predicates::from_scan_request(&None);
+        let mut succeeded = FlowStat::default();
+        succeeded.execution.insert(
+            3,
+            FlowExecutionStat {
+                status: "SUCCEEDED".into(),
+                last_affected_rows: Some(0),
+                last_scan_output_rows: Some(12),
+                last_scan_output_bytes: Some(384),
+                ..Default::default()
+            },
+        );
         builder.add_flow_statistic(&predicates, 1, "reported", &Some(flow_stat), NOW);
         builder.add_flow_statistic(&predicates, 2, "silent", &None, NOW);
+        builder.add_flow_statistic(&predicates, 3, "filtered", &Some(succeeded), NOW);
         let batch = builder.finish().unwrap();
+
+        assert_eq!(Some(0), number(&batch, 2, LAST_AFFECTED_ROWS));
+        assert_eq!(Some(12), number(&batch, 2, LAST_SCAN_OUTPUT_ROWS));
+        assert_eq!(Some(384), number(&batch, 2, LAST_SCAN_OUTPUT_BYTES));
+        assert_eq!(None, number(&batch, 0, LAST_SCAN_OUTPUT_BYTES));
 
         // A flow that reported an execution summary.
         assert_eq!(Some("FAILED"), text(&batch, 0, STATUS));
@@ -557,6 +589,8 @@ mod tests {
             FAILURE_COUNT,
             SKIPPED_COUNT,
             FALLBACK_COUNT,
+            LAST_SCAN_OUTPUT_ROWS,
+            LAST_SCAN_OUTPUT_BYTES,
         ] {
             assert!(
                 column_of(&batch, name).is_null(1),

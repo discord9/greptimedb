@@ -41,20 +41,57 @@ ADMIN FLUSH_FLOW('flow_diag');
 +-------------------------------+
 
 SELECT status, last_affected_rows, success_count >= 2 AS counted,
-       execution_count = success_count AS all_succeeded, fallback_count
+       execution_count = success_count AS all_succeeded, fallback_count,
+       last_scan_output_rows, last_scan_output_bytes > 0 AS has_scan_output
 FROM information_schema.flow_statistics WHERE flow_name = 'flow_diag';
 
-+-----------+--------------------+---------+---------------+----------------+
-| status    | last_affected_rows | counted | all_succeeded | fallback_count |
-+-----------+--------------------+---------+---------------+----------------+
-| SUCCEEDED | 1                  | true    | true          | 0              |
-+-----------+--------------------+---------+---------------+----------------+
++-----------+--------------------+---------+---------------+----------------+-----------------------+-----------------+
+| status    | last_affected_rows | counted | all_succeeded | fallback_count | last_scan_output_rows | has_scan_output |
++-----------+--------------------+---------+---------------+----------------+-----------------------+-----------------+
+| SUCCEEDED | 1                  | true    | true          | 0              | 1                     | true            |
++-----------+--------------------+---------+---------------+----------------+-----------------------+-----------------+
 
 DROP FLOW flow_diag;
 
 Affected Rows: 0
 
 DROP TABLE flow_diag_sink;
+
+Affected Rows: 0
+
+-- Aggregation writes one row but consumes both source rows.
+INSERT INTO flow_diag_src VALUES ('2026-01-01 00:00:01', 2);
+
+Affected Rows: 1
+
+CREATE FLOW flow_diag_sum SINK TO flow_diag_sum_sink EVAL INTERVAL '1h' AS
+SELECT SUM(n) AS total FROM flow_diag_src;
+
+Affected Rows: 0
+
+ADMIN FLUSH_FLOW('flow_diag_sum');
+
++-----------------------------------+
+| ADMIN FLUSH_FLOW('flow_diag_sum') |
++-----------------------------------+
+| 1                                 |
++-----------------------------------+
+
+SELECT last_affected_rows, last_scan_output_rows,
+       last_scan_output_bytes > 0 AS has_scan_output
+FROM information_schema.flow_statistics WHERE flow_name = 'flow_diag_sum';
+
++--------------------+-----------------------+-----------------+
+| last_affected_rows | last_scan_output_rows | has_scan_output |
++--------------------+-----------------------+-----------------+
+| 1                  | 2                     | true            |
++--------------------+-----------------------+-----------------+
+
+DROP FLOW flow_diag_sum;
+
+Affected Rows: 0
+
+DROP TABLE flow_diag_sum_sink;
 
 Affected Rows: 0
 

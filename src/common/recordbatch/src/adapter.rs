@@ -1035,6 +1035,19 @@ pub struct RecordBatchMetrics {
     /// no later row of the stream is below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_watermark: Option<u32>,
+    /// Rows emitted by the plan's actual `RegionScanExec` nodes.
+    ///
+    /// This counts logical scan output, not rows written to a sink and not
+    /// physical storage I/O. `None` when the plan did not report every region
+    /// scan completely; a partial scan must not look like zero cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_output_rows: Option<u64>,
+    /// Bytes emitted by the plan's actual `RegionScanExec` nodes.
+    ///
+    /// This is the decoded logical output size, not storage or network I/O.
+    /// `None` when the plan did not report every region scan completely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_output_bytes: Option<u64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2409,6 +2422,8 @@ mod test {
         );
         let mut metrics: RecordBatchMetrics = serde_json::from_slice(legacy).unwrap();
         assert_eq!(metrics.table_watermark, None);
+        assert_eq!(metrics.scan_output_rows, None);
+        assert_eq!(metrics.scan_output_bytes, None);
         assert_eq!(serde_json::to_vec(&metrics).unwrap(), legacy);
 
         metrics.table_watermark = Some(1025);
@@ -2425,6 +2440,21 @@ mod test {
     fn test_recordbatch_metrics_skips_empty_region_watermarks_on_serialize() {
         let value = serde_json::to_value(RecordBatchMetrics::default()).unwrap();
         assert!(value.get("region_watermarks").is_none());
+    }
+
+    #[test]
+    fn test_recordbatch_metrics_scan_output_serde() {
+        let metrics = RecordBatchMetrics {
+            scan_output_rows: Some(7),
+            scan_output_bytes: Some(4096),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(value.get("scan_output_rows"), Some(&json!(7)));
+        assert_eq!(value.get("scan_output_bytes"), Some(&json!(4096)));
+        let decoded: RecordBatchMetrics = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.scan_output_rows, Some(7));
+        assert_eq!(decoded.scan_output_bytes, Some(4096));
     }
 
     #[test]

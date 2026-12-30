@@ -29,6 +29,7 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use session::context::QueryContextRef;
 use store_api::memory_pool::{STRIPES, thread_stripe};
+use table::table::scan::RegionScanExec;
 
 use crate::dist_plan::MergeScanExec;
 use crate::error::Result;
@@ -281,11 +282,18 @@ impl<F: FnOnce() + Unpin> Stream for OnDone<F> {
 pub struct RegionWatermarkMetricsStream {
     stream: SendableRecordBatchStream,
     plan: Arc<dyn ExecutionPlan>,
+    finished: bool,
+    failed: bool,
 }
 
 impl RegionWatermarkMetricsStream {
     pub fn new(stream: SendableRecordBatchStream, plan: Arc<dyn ExecutionPlan>) -> Self {
-        Self { stream, plan }
+        Self {
+            stream,
+            plan,
+            finished: false,
+            failed: false,
+        }
     }
 }
 
@@ -304,9 +312,13 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         let mut metrics = self.stream.metrics()?;
-        let region_watermarks = collect_region_watermarks(self.plan.clone());
-        if !region_watermarks.is_empty() {
-            metrics.region_watermarks = region_watermarks;
+        // MergeScan caches snapshots before yielding each batch. A LIMIT can
+        // stop there, so never publish partial counters as terminal output.
+        let complete = self.finished && !self.failed;
+        collect_terminal_metrics(self.plan.clone(), &mut metrics, complete);
+        if !complete {
+            metrics.scan_output_rows = None;
+            metrics.scan_output_bytes = None;
         }
         Some(metrics)
     }
@@ -316,7 +328,13 @@ impl Stream for RegionWatermarkMetricsStream {
     type Item = common_recordbatch::error::Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.stream).poll_next(cx)
+        let next = Pin::new(&mut self.stream).poll_next(cx);
+        match &next {
+            Poll::Ready(None) => self.finished = true,
+            Poll::Ready(Some(Err(_))) => self.failed = true,
+            _ => {}
+        }
+        next
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -348,15 +366,12 @@ pub fn maybe_attach_region_watermark_metrics(
 pub fn terminal_recordbatch_metrics_from_plan(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Option<RecordBatchMetrics> {
-    let region_watermarks = collect_region_watermarks(plan);
-    if region_watermarks.is_empty() {
-        None
-    } else {
-        Some(RecordBatchMetrics {
-            region_watermarks,
-            ..Default::default()
-        })
-    }
+    let mut metrics = RecordBatchMetrics::default();
+    collect_terminal_metrics(plan, &mut metrics, true);
+    (!metrics.region_watermarks.is_empty()
+        || metrics.scan_output_rows.is_some()
+        || metrics.scan_output_bytes.is_some())
+    .then_some(metrics)
 }
 
 /// Collects terminal record-batch metrics from `plan` only when requested.
@@ -371,27 +386,69 @@ pub fn terminal_recordbatch_metrics_from_plan_if_requested(
     }
 }
 
-fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
-    let mut merged = BTreeMap::<u64, MergeState>::new();
+/// Read each remote snapshot once for both watermarks and scan output. Only
+/// terminal scan fields are authoritative: legacy plan descriptions may be
+/// partial, and MergeScanExec's own output can already be aggregated.
+fn collect_terminal_metrics(
+    plan: Arc<dyn ExecutionPlan>,
+    metrics: &mut RecordBatchMetrics,
+    collect_output: bool,
+) {
+    let mut merged = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     let mut stack = vec![plan];
-
-    while let Some(plan) = stack.pop() {
-        if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
-            && !merge_scan.is_flow_sink_scan()
-        {
-            merge_merge_scan_region_watermarks(
-                &mut merged,
-                merge_scan
-                    .regions()
-                    .iter()
-                    .map(|region_id| region_id.as_u64()),
-                merge_scan.sub_stage_metrics(),
-            );
+    let mut total = None;
+    let mut observe = |rows: Option<u64>, bytes: Option<u64>| {
+        let (r, b) = total.unwrap_or((Some(0u64), Some(0u64)));
+        total = Some((
+            r.zip(rows).and_then(|(x, y)| x.checked_add(y)),
+            b.zip(bytes).and_then(|(x, y)| x.checked_add(y)),
+        ));
+    };
+    while let Some(node) = stack.pop() {
+        // A shared plan node already accumulates all its executions.
+        if !seen.insert(Arc::as_ptr(&node).cast::<()>()) {
+            continue;
         }
-        stack.extend(plan.children().into_iter().cloned());
+        if collect_output && let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+            let local = scan.metrics();
+            let sum = |name: &str| {
+                let mut values = local
+                    .as_ref()?
+                    .iter()
+                    .map(|m| m.value())
+                    .filter(|v| v.name() == name)
+                    .map(|v| v.as_usize() as u64);
+                let first = values.next()?;
+                values.try_fold(first, u64::checked_add)
+            };
+            observe(sum("output_rows"), sum("output_bytes"));
+        } else if let Some(scan) = node.downcast_ref::<MergeScanExec>() {
+            let stages = scan.sub_stage_metrics();
+            if stages.len() != scan.regions().len() {
+                observe(None, None);
+            } else {
+                for stage in &stages {
+                    observe(stage.scan_output_rows, stage.scan_output_bytes);
+                }
+            }
+            if !scan.is_flow_sink_scan() {
+                merge_merge_scan_region_watermarks(
+                    &mut merged,
+                    scan.regions().iter().map(|id| id.as_u64()),
+                    stages,
+                );
+            }
+        }
+        stack.extend(node.children().into_iter().cloned());
     }
-
-    finalize_region_watermarks(merged)
+    if !merged.is_empty() {
+        metrics.region_watermarks = finalize_region_watermarks(merged);
+    }
+    if let Some((rows, bytes)) = total {
+        metrics.scan_output_rows = rows;
+        metrics.scan_output_bytes = bytes;
+    }
 }
 
 /// Merge a batch of per-region watermark entries into the global merged state.
@@ -633,6 +690,87 @@ mod tests {
                 watermark: None,
             }]
         );
+    }
+
+    /// A local scan over `rows` rows of an `(INT32, TIMESTAMP)` schema.
+    fn test_region_scan_with_rows(region_id: RegionId, rows: usize) -> (Arc<RegionScanExec>, u64) {
+        use api::v1::SemanticType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("v", ConcreteDataType::int32_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let schema = metadata.schema.clone();
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(Int32Vector::from_vec(vec![1i32; rows])) as _,
+            Arc::new(TimestampMillisecondVector::from_slice(vec![0i64; rows])) as _,
+        ];
+        let batch = RecordBatch::new(schema.clone(), columns).unwrap();
+        let bytes = batch.logical_slice_memory_size() as u64;
+        let stream = common_recordbatch::RecordBatches::try_new(schema, vec![batch])
+            .unwrap()
+            .as_stream();
+        let scanner = Box::new(store_api::region_engine::SinglePartitionScanner::new(
+            stream, false, metadata, None,
+        ));
+        let scan = Arc::new(
+            RegionScanExec::new(scanner, store_api::storage::ScanRequest::default(), None).unwrap(),
+        );
+        (scan, bytes)
+    }
+
+    #[tokio::test]
+    async fn terminal_metrics_collect_real_region_scan_output_only_at_eof() {
+        use common_recordbatch::adapter::RecordBatchStreamAdapter;
+        use futures::TryStreamExt;
+
+        let (plan, expected_bytes) = test_region_scan_with_rows(RegionId::new(4242, 1), 3);
+        let stream = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap();
+        let mut adapter = RecordBatchStreamAdapter::try_new(stream).unwrap();
+        adapter.set_metrics2(plan.clone());
+        let mut stream = RegionWatermarkMetricsStream::new(Box::pin(adapter), plan.clone());
+        assert!(stream.try_next().await.unwrap().is_some());
+        let partial = stream.metrics().unwrap_or_default();
+        assert_eq!(partial.scan_output_rows, None);
+        assert_eq!(partial.scan_output_bytes, None);
+        assert!(stream.try_next().await.unwrap().is_none());
+        for metrics in [
+            stream.metrics().unwrap(),
+            terminal_recordbatch_metrics_from_plan(plan).unwrap(),
+        ] {
+            assert_eq!(metrics.scan_output_rows, Some(3));
+            assert_eq!(metrics.scan_output_bytes, Some(expected_bytes));
+            assert!(metrics.region_watermarks.is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_metrics_scan_output_is_none_without_scan_metrics() {
+        let (scan, _) = test_region_scan_with_rows(RegionId::new(4242, 2), 1);
+        let plan: Arc<dyn ExecutionPlan> = scan;
+
+        // The scan never executed, so it reported no output figures. A plan
+        // with neither watermarks nor complete scan cost reports no metrics.
+        assert!(terminal_recordbatch_metrics_from_plan(plan).is_none());
     }
 
     #[test]

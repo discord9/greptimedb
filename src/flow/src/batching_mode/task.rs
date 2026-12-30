@@ -60,7 +60,8 @@ use crate::batching_mode::eval_schedule::{EvalSchedule, select_due_scheduled_tim
 use crate::batching_mode::frontend_client::{FrontendClient, PeerDesc};
 use crate::batching_mode::state::{
     CheckpointMode, DirtyTimeWindows, ExecutionFailureStage, ExecutionRound, ExecutionTrigger,
-    FilterExprInfo, ROUND_STATUS_RUNNING, ROUND_STATUS_UNKNOWN, TaskState, to_df_literal,
+    FilterExprInfo, ROUND_STATUS_RUNNING, ROUND_STATUS_UNKNOWN, ScanOutputMetrics, TaskState,
+    to_df_literal,
 };
 use crate::batching_mode::table_creator::{QueryType, create_table_with_expr};
 use crate::batching_mode::time_window::TimeWindowExpr;
@@ -82,6 +83,25 @@ use crate::{Error, FlowId};
 
 mod ckpt;
 mod inc;
+
+/// Snapshots the optional scan output metrics carried by an existing terminal
+/// metrics handle.
+///
+/// Only a final, error-free terminal metrics payload is measurable. A missing
+/// payload, an incomplete stream, or a completion error yields `None` fields so
+/// the task summary reports the round as unmeasurable.
+fn terminal_scan_output_metrics(res: &OutputWithMetrics) -> ScanOutputMetrics {
+    if !res.metrics.is_ready() || res.metrics.completion_error().is_some() {
+        return ScanOutputMetrics::default();
+    }
+    let Some(metrics) = res.metrics.get() else {
+        return ScanOutputMetrics::default();
+    };
+    ScanOutputMetrics {
+        rows: metrics.scan_output_rows,
+        bytes: metrics.scan_output_bytes,
+    }
+}
 
 /// Returns the current wall-clock Unix timestamp in seconds.
 fn wall_clock_unix_secs() -> i64 {
@@ -1397,6 +1417,9 @@ impl BatchingTask {
     ) -> Result<Option<(Result<OutputWithMetrics, Error>, Duration)>, Error> {
         let instant = Instant::now();
         let flow_id = self.config.flow_id;
+        // Bind terminal scan output to the round that started this execution,
+        // so a query finishing late can never be attributed to a newer round.
+        let scan_output_round = self.state.read().unwrap().active_round_id();
 
         // A caller-fenced incremental delta reads `(checkpoints, high]` on every
         // source region, so its fence is proved before any rewrite or dispatch.
@@ -1634,10 +1657,13 @@ impl BatchingTask {
                 if let Some(error) = res.metrics.completion_error() {
                     warn!("Flow {flow_id} completed with terminal metrics error: {error}");
                 }
+                let scan_output = self.record_terminal_scan_output(scan_output_round, &res);
                 debug!(
-                    "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
+                    "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}, scan_output_rows: {:?}, scan_output_bytes: {:?}",
                     elapsed,
-                    res.region_watermark_map()
+                    res.region_watermark_map(),
+                    scan_output.rows,
+                    scan_output.bytes
                 );
                 METRIC_FLOW_ROWS
                     .with_label_values(&[format!("{}-out-batching", flow_id).as_str()])
@@ -1646,6 +1672,25 @@ impl BatchingTask {
             }
             Err(err) => Ok(Some((Err(err), elapsed))),
         }
+    }
+
+    /// Stages the terminal scan output measured by `res` for `round_id`.
+    ///
+    /// Raw callers outside a task round have no `round_id` and do not affect
+    /// the execution summary. Returns the snapshot for logging.
+    fn record_terminal_scan_output(
+        &self,
+        round_id: Option<u64>,
+        res: &OutputWithMetrics,
+    ) -> ScanOutputMetrics {
+        let scan_output = terminal_scan_output_metrics(res);
+        if let Some(round_id) = round_id {
+            self.state
+                .write()
+                .unwrap()
+                .record_round_scan_output(round_id, scan_output);
+        }
+        scan_output
     }
 
     /// Restore dirty windows consumed by a failed query so they are retried on

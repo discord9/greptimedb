@@ -111,6 +111,16 @@ impl ExecutionRound {
     }
 }
 
+/// Terminal scan output measured by a round's query.
+///
+/// Both fields copy the optional scan metrics already carried by the query's
+/// terminal metrics. `None` means the metric was not measurable for this round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScanOutputMetrics {
+    pub rows: Option<u64>,
+    pub bytes: Option<u64>,
+}
+
 /// The state of the [`BatchingTask`].
 #[derive(Debug)]
 pub struct TaskState {
@@ -127,6 +137,8 @@ pub struct TaskState {
     /// Fixed-size execution summary of this task, reported by the heartbeat and
     /// by `SHOW FLOW STATUS`. It is in-memory only and never persisted.
     execution_stat: FlowExecutionStat,
+    /// Query totals staged until the current round succeeds.
+    round_scan_output: Option<ScanOutputMetrics>,
     /// Dirty Time windows need to be updated
     /// mapping of `start -> end` and non-overlapping
     pub(crate) dirty_time_windows: DirtyTimeWindows,
@@ -162,6 +174,7 @@ impl TaskState {
             last_exec_time_millis: None,
             start_time_millis: None,
             execution_stat: FlowExecutionStat::default(),
+            round_scan_output: None,
             dirty_time_windows,
             checkpoint_mode: CheckpointMode::FullSnapshot,
             pending_fenced_repair: None,
@@ -229,10 +242,36 @@ impl TaskState {
         stat.trigger_type = Some(trigger.as_label().to_string());
         stat.last_scheduled_time = scheduled_time_ms;
         stat.last_start_time = Some(common_time::util::current_time_millis());
+        self.round_scan_output = None;
         ExecutionRound {
             round_id: stat.execution_count,
             started: Instant::now(),
         }
+    }
+
+    pub(crate) fn active_round_id(&self) -> Option<u64> {
+        (self.execution_stat.status == ROUND_STATUS_RUNNING)
+            .then_some(self.execution_stat.execution_count)
+    }
+
+    pub(crate) fn record_round_scan_output(&mut self, round_id: u64, output: ScanOutputMetrics) {
+        if self.active_round_id() != Some(round_id) {
+            return;
+        }
+        // A partial sum would understate the cost of a multi-query round.
+        self.round_scan_output = Some(match self.round_scan_output {
+            None => output,
+            Some(total) => ScanOutputMetrics {
+                rows: total
+                    .rows
+                    .zip(output.rows)
+                    .and_then(|(a, b)| a.checked_add(b)),
+                bytes: total
+                    .bytes
+                    .zip(output.bytes)
+                    .and_then(|(a, b)| a.checked_add(b)),
+            },
+        });
     }
 
     /// Records a round that ran a query, including one that wrote zero rows.
@@ -247,9 +286,12 @@ impl TaskState {
         let stat = &mut self.execution_stat;
         stat.success_count = stat.success_count.saturating_add(1);
         if round.is_current(stat) {
+            let scan_output = self.round_scan_output.take().unwrap_or_default();
             Self::mark_round_finished(stat, round, ROUND_STATUS_SUCCEEDED);
             stat.last_success_time = stat.last_finish_time;
             stat.last_affected_rows = Some(affected_rows as u64);
+            stat.last_scan_output_rows = scan_output.rows;
+            stat.last_scan_output_bytes = scan_output.bytes;
         }
     }
 
@@ -262,8 +304,10 @@ impl TaskState {
         stat.skipped_count = stat.skipped_count.saturating_add(1);
         if round.is_current(stat) {
             Self::mark_round_finished(stat, round, ROUND_STATUS_SKIPPED);
-            // No query ran, so a previous row count no longer describes this flow.
+            // No query ran, so previous row and scan counts no longer describe this flow.
             stat.last_affected_rows = None;
+            stat.last_scan_output_rows = None;
+            stat.last_scan_output_bytes = None;
         }
     }
 
@@ -283,6 +327,8 @@ impl TaskState {
             Self::mark_round_finished(stat, round, ROUND_STATUS_FAILED);
             stat.last_error_time = stat.last_finish_time;
             stat.last_affected_rows = None;
+            stat.last_scan_output_rows = None;
+            stat.last_scan_output_bytes = None;
             stat.last_error_stage = Some(stage.as_label().to_string());
             stat.last_error_code = Some(code as u32);
             stat.last_error_message = Some(code.as_ref().to_string());
@@ -1328,6 +1374,135 @@ mod test {
         assert_eq!(Some(1_700_000_000_000), stat.last_scheduled_time);
         assert_eq!(Some(3), stat.last_affected_rows);
         assert_eq!(None, stat.last_error_time);
+    }
+
+    #[test]
+    fn test_execution_round_summary_tracks_scan_output_or_none() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        let round = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        assert_eq!(Some(round.round_id), state.active_round_id());
+        state.record_round_scan_output(
+            round.round_id,
+            ScanOutputMetrics {
+                rows: Some(12),
+                bytes: Some(384),
+            },
+        );
+        state.finish_execution_round_succeeded(round, 1);
+        let stat = state.execution_stat();
+        assert_eq!(Some(12), stat.last_scan_output_rows);
+        assert_eq!(Some(384), stat.last_scan_output_bytes);
+        assert_eq!(None, state.active_round_id());
+
+        // A late record after the round finished is ignored.
+        state.record_round_scan_output(
+            round.round_id,
+            ScanOutputMetrics {
+                rows: Some(99),
+                bytes: Some(99),
+            },
+        );
+        assert_eq!(Some(12), state.execution_stat().last_scan_output_rows);
+
+        // A successful round with unmeasurable terminal metrics clears the
+        // previous values instead of carrying them forward.
+        let round = state.begin_execution_round(ExecutionTrigger::DirtyWindow, None);
+        state.finish_execution_round_succeeded(round, 0);
+        assert_eq!(None, state.execution_stat().last_scan_output_rows);
+        assert_eq!(None, state.execution_stat().last_scan_output_bytes);
+
+        // A skipped round has no query measurement.
+        let round = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        state.record_round_scan_output(
+            round.round_id,
+            ScanOutputMetrics {
+                rows: Some(5),
+                bytes: Some(50),
+            },
+        );
+        state.finish_execution_round_skipped(round);
+        assert_eq!(None, state.execution_stat().last_scan_output_rows);
+        assert_eq!(None, state.execution_stat().last_scan_output_bytes);
+
+        // A failed round clears any measurement staged by its query.
+        let round = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        state.record_round_scan_output(
+            round.round_id,
+            ScanOutputMetrics {
+                rows: Some(7),
+                bytes: Some(70),
+            },
+        );
+        state.finish_execution_round_failed(
+            round,
+            &Error::Unexpected {
+                reason: "late failure".to_string(),
+                location: snafu::location!(),
+            },
+            ExecutionFailureStage::PlanExecution,
+        );
+        assert_eq!(None, state.execution_stat().last_scan_output_rows);
+        assert_eq!(None, state.execution_stat().last_scan_output_bytes);
+    }
+
+    #[test]
+    fn test_stale_execution_round_keeps_newer_round_scan_output() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        let stale = state.begin_execution_round(ExecutionTrigger::Manual, None);
+        state.record_round_scan_output(
+            stale.round_id,
+            ScanOutputMetrics {
+                rows: Some(9),
+                bytes: Some(90),
+            },
+        );
+        // The newer round clears the stale stage and becomes the only round
+        // allowed to bind scan output.
+        let current = state.begin_execution_round(ExecutionTrigger::Scheduled, None);
+        state.record_round_scan_output(
+            stale.round_id,
+            ScanOutputMetrics {
+                rows: Some(8),
+                bytes: Some(80),
+            },
+        );
+        state.record_round_scan_output(
+            current.round_id,
+            ScanOutputMetrics {
+                rows: Some(3),
+                bytes: Some(30),
+            },
+        );
+        state.record_round_scan_output(
+            current.round_id,
+            ScanOutputMetrics {
+                rows: Some(2),
+                bytes: None,
+            },
+        );
+        state.finish_execution_round_succeeded(current, 3);
+        state.finish_execution_round_failed(
+            stale,
+            &Error::Unexpected {
+                reason: "late failure".to_string(),
+                location: snafu::location!(),
+            },
+            ExecutionFailureStage::PlanExecution,
+        );
+
+        let stat = state.execution_stat();
+        assert_eq!(Some(5), stat.last_scan_output_rows);
+        assert_eq!(None, stat.last_scan_output_bytes);
+        assert_eq!(ROUND_STATUS_SUCCEEDED, stat.status);
+        assert_eq!(2, stat.execution_count);
+        assert_eq!(1, stat.success_count);
+        assert_eq!(1, stat.failure_count);
     }
 
     #[test]
