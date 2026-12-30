@@ -273,14 +273,11 @@ mod tests {
     #[test]
     fn test_invalid_persisted_options_are_rejected_by_getters() {
         let column = ColumnSchema::new("v", ConcreteDataType::int64_datatype(), true);
-        let field = Field::try_from(&column).unwrap().with_metadata(
-            [
-                (HLL_KEY.to_string(), r#"{"precision":19}"#.to_string()),
-                (KLL_KEY.to_string(), r#"{"capacity":0}"#.to_string()),
-                (MG_KEY.to_string(), "malformed json".to_string()),
-            ]
-            .into(),
-        );
+        let field = Field::try_from(&column).unwrap().with_metadata([
+            (HLL_KEY, r#"{"precision":19}"#),
+            (KLL_KEY, r#"{"capacity":0}"#),
+            (MG_KEY, "malformed json"),
+        ]);
         let column = ColumnSchema::try_from(&field).unwrap();
         assert!(column.hll_options().is_err());
         assert!(column.kll_options().is_err());

@@ -158,7 +158,7 @@ fn plan(table_info: &TableInfo, filter: datafusion_expr::Expr) -> LogicalPlan {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(table),
     )));
-    LogicalPlanBuilder::scan_with_filters("bench", table_source, None, vec![])
+    LogicalPlanBuilder::scan("bench", table_source, None)
         .unwrap()
         .filter(filter)
         .unwrap()
