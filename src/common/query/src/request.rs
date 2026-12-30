@@ -35,7 +35,7 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::LogicalPlan;
 use datafusion_physical_expr::expressions::{Column, InListExpr, Literal};
 use datafusion_physical_expr::{conjunction, split_conjunction};
-use datafusion_physical_plan::joins::HashTableLookupExpr;
+use datafusion_physical_plan::joins::{HashTableLookupExpr, LookupBuildKey};
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
 use datafusion_proto::physical_plan::to_proto::{
@@ -328,7 +328,7 @@ impl BoundedPhysicalExprEncoder {
         lookup: &HashTableLookupExpr,
         codec: &dyn PhysicalExtensionCodec,
     ) -> DataFusionResult<PhysicalExprNode> {
-        let membership = match RemoteMembership::from_lookup(lookup, self.max_payload_bytes) {
+        let membership = match remote_membership(lookup, self.max_payload_bytes) {
             Ok(membership) => membership,
             // A lookup without a key list has no wire form at all: that is a shape
             // refusal, not a size one.
@@ -339,21 +339,20 @@ impl BoundedPhysicalExprEncoder {
                 return Err(self.abort_over_budget_membership(build_keys));
             }
         };
-        // The count bound is enforced once more before any literal exists, so a build side
-        // larger than the budget can hold is never materialized. This cannot fail for any
-        // other reason here: the accessor already guaranteed a non-empty, `NULL`-free
-        // `Utf8` list, so a refusal is again a size refusal.
-        let Some(literals) = utf8_list_literals(
-            &membership.values,
-            max_membership_values(self.max_payload_bytes),
-        ) else {
-            return Err(self.abort_over_budget_membership(membership.values.len()));
-        };
-
+        // The accessor checks the entire build before we materialize any literal.
+        // Append partitions to one IN list without concatenating Arrow buffers.
         let before_children = self.encoded_bytes.get();
-        let mut list = Vec::with_capacity(literals.len());
-        for literal in literals {
-            list.push(self.physical_expr_to_proto(&literal, codec)?);
+        let mut list = Vec::with_capacity(membership.value_count());
+        for values in membership.partitions() {
+            let Some(literals) = utf8_list_literals(
+                values,
+                max_membership_values(self.max_payload_bytes) - list.len(),
+            ) else {
+                return Err(self.abort_over_budget_membership(membership.value_count()));
+            };
+            for literal in literals {
+                list.push(self.physical_expr_to_proto(&literal, codec)?);
+            }
         }
 
         // The `InList` proto is built by hand instead of going through the generic
@@ -367,7 +366,7 @@ impl BoundedPhysicalExprEncoder {
             expr_id: None,
             expr_type: Some(PhysicalExprNodeType::InList(Box::new(PhysicalInListNode {
                 expr: Some(Box::new(
-                    self.physical_expr_to_proto(&membership.key, codec)?,
+                    self.physical_expr_to_proto(membership.key(), codec)?,
                 )),
                 list,
                 negated: false,
@@ -612,53 +611,38 @@ impl ConjunctRetention {
 /// and no in-payload version tag are needed, and it is charged against the normal
 /// payload budget. Only the build-key list itself is consulted here; the wire form
 /// never depends on where the lookup sits in the predicate tree.
-struct RemoteMembership {
-    /// Probe-side key expression, reused as the `InList` operand.
-    key: Arc<dyn PhysicalExpr>,
-    /// Published build key values, tied to the lookup's build lease.
-    values: ArrayRef,
-}
-
-impl RemoteMembership {
-    /// Key-list membership of `lookup`, or the reason it cannot be written.
-    ///
-    /// The count bound handed to DataFusion is derived from the byte budget (see
-    /// [`max_membership_values`]) instead of being a policy constant, and the byte bound
-    /// is the raw payload budget itself, which every build-key buffer has to fit before it
-    /// can be written as literals. Both are conservative early guards, not the exact
-    /// serialized frame length: the encoder still charges every literal against the budget
-    /// node by node.
-    ///
-    /// The accessor keeps the value-level limitations — it returns `None` for lookups
-    /// without a build lease (e.g. a test-only lookup), composite keys, non-`Utf8` keys
-    /// (integer/float/decimal/dictionary/unknown), and `NULL`-containing or empty build
-    /// keys — and [`utf8_list_literals`] re-checks everything it materializes. Those are
-    /// accessor and materialization limitations, not encoder policy.
-    ///
-    /// The accessor folds its shape and size checks into one `None`, so a key list that
-    /// exists but exceeds the bounds is told apart by asking again with the bounds lifted:
-    /// only a list that exists at all can be refused for its size, and a size refusal must
-    /// not be reported as a predicate without a wire form (it is
-    /// [`CommonQueryError::DynFilterPayloadTooLarge`], not
-    /// [`CommonQueryError::DynFilterUnsupported`]).
-    fn from_lookup(
-        lookup: &HashTableLookupExpr,
-        max_payload_bytes: usize,
-    ) -> Result<Self, MembershipRefusal> {
-        match lookup
-            .build_key_membership(max_membership_values(max_payload_bytes), max_payload_bytes)
-        {
-            Some(membership) => Ok(Self {
-                key: Arc::clone(membership.key()),
-                values: Arc::clone(membership.values()),
-            }),
-            None => Err(match lookup.build_key_membership(usize::MAX, usize::MAX) {
-                Some(unbounded) => MembershipRefusal::OverBudget {
-                    build_keys: unbounded.values().len(),
-                },
-                None => MembershipRefusal::NoKeyList,
-            }),
-        }
+///
+/// The count bound handed to DataFusion is derived from the byte budget (see
+/// [`max_membership_values`]) instead of being a policy constant, and the byte bound
+/// is the raw payload budget itself, which every build-key buffer has to fit before it
+/// can be written as literals. Both are conservative early guards, not the exact
+/// serialized frame length: the encoder still charges every literal against the budget
+/// node by node.
+///
+/// The accessor keeps the value-level limitations — it returns `None` for lookups
+/// without a build lease (e.g. a test-only lookup), composite keys, non-`Utf8` keys
+/// (integer/float/decimal/dictionary/unknown), and `NULL`-containing or empty build
+/// keys — and [`utf8_list_literals`] re-checks everything it materializes. Those are
+/// accessor and materialization limitations, not encoder policy.
+///
+/// The accessor folds its shape and size checks into one `None`, so a key list that
+/// exists but exceeds the bounds is told apart by asking again with the bounds lifted:
+/// only a list that exists at all can be refused for its size, and a size refusal must
+/// not be reported as a predicate without a wire form (it is
+/// [`CommonQueryError::DynFilterPayloadTooLarge`], not
+/// [`CommonQueryError::DynFilterUnsupported`]).
+fn remote_membership(
+    lookup: &HashTableLookupExpr,
+    max_payload_bytes: usize,
+) -> Result<LookupBuildKey<'_>, MembershipRefusal> {
+    match lookup.build_key_membership(max_membership_values(max_payload_bytes), max_payload_bytes) {
+        Some(membership) => Ok(membership),
+        None => Err(match lookup.build_key_membership(usize::MAX, usize::MAX) {
+            Some(unbounded) => MembershipRefusal::OverBudget {
+                build_keys: unbounded.value_count(),
+            },
+            None => MembershipRefusal::NoKeyList,
+        }),
     }
 }
 
@@ -683,7 +667,7 @@ enum MembershipRefusal {
 /// `NULL`-free, non-dictionary `Utf8` array of at most `max_values` entries. `max_values`
 /// is checked *before* a [`Literal`] is created for every build key, so an over-large
 /// build side is refused instead of being materialized and then measured. The caller has
-/// already been through [`RemoteMembership::from_lookup`], so a refusal here can only be
+/// already been through [`remote_membership`], so a refusal here can only be
 /// the count bound and is reported as a size refusal, not as a missing wire form.
 fn utf8_list_literals(values: &ArrayRef, max_values: usize) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
     let values = values.as_any().downcast_ref::<StringArray>()?;
@@ -1569,8 +1553,6 @@ mod tests {
 /// equivalence — see `not_lookup_becomes_not_in` for the `NULL` caveat.
 #[cfg(test)]
 mod remote_membership_tests {
-    use std::collections::BTreeMap;
-
     use datafusion::arrow::array::{
         ArrayRef, BooleanArray, Float64Array, Int32Array, StringArray, StringDictionaryBuilder,
     };
@@ -1580,7 +1562,7 @@ mod remote_membership_tests {
         BinaryExpr, CaseExpr, Column, InListExpr, IsNullExpr, Literal, NotExpr, lit,
     };
     use datafusion::physical_plan::PhysicalExpr;
-    use datafusion::physical_plan::joins::{HashExpr, HashTableLookupExpr};
+    use datafusion::physical_plan::joins::HashTableLookupExpr;
     use datafusion_expr::Operator;
 
     use super::remote_membership_test_support::{
@@ -1665,35 +1647,22 @@ mod remote_membership_tests {
         (original_selected, decoded_selected)
     }
 
-    /// Branch chosen by the CASE routing expression for every row.
-    fn routed_branch(case: &CaseExpr, batch: &RecordBatch) -> Vec<u64> {
-        let routing = case.expr().expect("hash routing operand");
-        let array = routing
-            .evaluate(batch)
-            .unwrap()
-            .into_array(batch.num_rows())
-            .unwrap();
-        let branches = array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-            .unwrap();
-        (0..batch.num_rows())
-            .map(|index| branches.value(index))
-            .collect()
+    fn assert_merged_producer(expr: &Arc<dyn PhysicalExpr>) {
+        assert!(has_expr::<HashTableLookupExpr>(expr), "{expr}");
+        assert!(!has_expr::<CaseExpr>(expr), "{expr}");
+        assert_has_bounds(expr);
     }
 
-    fn hash_seed(expr: &Arc<dyn PhysicalExpr>) -> u64 {
-        let mut seed = None;
-        expr.apply(|node| {
-            if let Some(hash) = node.downcast_ref::<HashExpr>() {
-                seed = Some(hash.seed());
-                Ok(TreeNodeRecursion::Stop)
-            } else {
-                Ok(TreeNodeRecursion::Continue)
-            }
-        })
-        .unwrap();
-        seed.expect("hash routing expression")
+    fn assert_only_bounds(filter: &RealDynFilter) {
+        assert_merged_producer(&filter.expr);
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        assert_has_bounds(&decoded);
+        assert!(!has_expr::<HashTableLookupExpr>(&decoded), "{decoded}");
+        assert!(!has_expr::<InListExpr>(&decoded), "{decoded}");
     }
 
     /// `trace_id` values used to evaluate recovered filters.
@@ -1755,7 +1724,7 @@ mod remote_membership_tests {
     }
 
     #[tokio::test]
-    async fn membership_preserves_three_branch_case_structure() {
+    async fn merged_membership_covers_every_partition_in_one_in_list() {
         let schema = one_column_schema("trace_id", DataType::Utf8);
         let (build, probe, values) = utf8_join(3);
         let trace_id = key("trace_id", 0);
@@ -1769,96 +1738,53 @@ mod remote_membership_tests {
         )
         .await;
 
-        // Three hash-routed partitions produce a three-branch CASE.
-        let original_case = filter
-            .expr
-            .downcast_ref::<CaseExpr>()
-            .expect("real three-branch CASE");
-        assert_eq!(original_case.when_then_expr().len(), 3);
+        let lookup = find_expr::<HashTableLookupExpr>(&filter.expr).expect("routed lookup");
+        let lookup = lookup.downcast_ref::<HashTableLookupExpr>().unwrap();
+        let membership = remote_membership(lookup, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES).unwrap();
+        assert_eq!(membership.partitions().len(), 3);
+        assert_merged_producer(&filter.expr);
 
+        // Every partition's build keys are written as one `IN` list, and the global
+        // bounds survive: no partition may go missing on the wire.
         let decoded = decode(
             &filter.expr,
             &filter.probe_schema,
             REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
         );
-        let case = decoded.downcast_ref::<CaseExpr>().expect("CASE preserved");
-        assert_eq!(case.when_then_expr().len(), 3);
-        assert!(case.else_expr().is_some());
-
-        // Routing is untouched: same operand expression and same `HashExpr` seed, so
-        // the receiver selects the same branch for every row.
+        assert!(!has_expr::<HashTableLookupExpr>(&decoded), "{decoded}");
+        assert_has_bounds(&decoded);
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1, "one merged membership list: {decoded}");
+        let mut recovered = in_list_values(&lists[0]);
         assert_eq!(
-            original_case.expr().unwrap().to_string(),
-            case.expr().unwrap().to_string()
+            recovered.len(),
+            values.len(),
+            "one literal per build key over all partitions: {decoded}"
         );
-        assert_eq!(
-            hash_seed(original_case.expr().unwrap()),
-            hash_seed(case.expr().unwrap())
-        );
-
-        // Branch-specific membership: the WHEN literal names the branch, so the values
-        // recovered for each branch can be checked individually.
-        let mut branch_values: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-        for (when, then) in case.when_then_expr() {
-            let branch = match when.downcast_ref::<Literal>().unwrap().value() {
-                ScalarValue::UInt64(Some(branch)) => *branch,
-                other => panic!("unexpected CASE routing literal: {other:?}"),
-            };
-            let lists = in_lists(then);
-            assert_eq!(lists.len(), 1, "each branch keeps its membership: {then}");
-            let mut branch_list = in_list_values(&lists[0]);
-            branch_list.sort();
-            assert!(
-                branch_values.insert(branch, branch_list).is_none(),
-                "branch {branch} appears twice"
-            );
-            assert_has_bounds(then);
-        }
-        assert_eq!(branch_values.len(), 3, "three distinct branches");
-
-        // Every build key is recovered exactly once, in its own branch.
-        let mut recovered = branch_values
-            .values()
-            .flatten()
-            .cloned()
-            .collect::<Vec<_>>();
         recovered.sort();
-        assert_eq!(recovered, values);
+        assert_eq!(recovered, values, "every partition's keys must be listed");
 
-        // Evaluation proves branch-specific routing: a row is selected iff its key is in
-        // the membership of the branch the routing sends it to.
+        // The merged list is exact for the whole build side, so on `NULL`-free keys the
+        // decoded predicate keeps exactly the rows the producer keeps. `trace-05x` sits
+        // inside the global bounds but on no build side, so only the list can reject it.
         let mut rows = values.clone();
-        rows.extend((0..4).map(|i| format!("miss-{i:02}")));
+        rows.push("trace-05x".to_string());
+        rows.push("miss-not-a-member".to_string());
+        rows.push("trace-zz".to_string());
         let batch = evaluation_batch(&schema, &rows);
         let (original_selected, decoded_selected) =
             assert_fail_open(&filter.expr, &decoded, &batch);
-        let branches = routed_branch(case, &batch);
-        for (row, value) in rows.iter().enumerate() {
-            let branch = branches[row];
-            let expected = branch_values
-                .get(&branch)
-                .is_some_and(|members| members.binary_search(value).is_ok());
-            assert_eq!(
-                decoded_selected[row], expected,
-                "row {value} routed to branch {branch} must be selected iff it is a \
-                 member of that branch's list"
-            );
-            // Build members must keep their decision; misses only ever widen.
-            if expected {
-                assert!(
-                    original_selected[row],
-                    "producer must select its own build member {value}"
-                );
-                assert!(decoded_selected[row]);
-            }
-        }
+        assert_eq!(
+            original_selected, decoded_selected,
+            "the merged membership must not change any row decision: {decoded}"
+        );
         assert!(
-            decoded_selected
-                .iter()
-                .filter(|selected| **selected)
-                .count()
-                >= values.len(),
-            "every build member must still be selected"
+            original_selected[..values.len()].iter().all(|kept| *kept),
+            "every build member must be selected"
+        );
+        assert!(
+            decoded_selected[values.len()..].iter().all(|kept| !*kept),
+            "no non-member may be selected: {decoded}"
         );
     }
 
@@ -2089,7 +2015,7 @@ mod remote_membership_tests {
         let unbounded = lookup
             .build_key_membership(usize::MAX, usize::MAX)
             .expect("the build lease holds the keys");
-        assert_eq!(unbounded.values().len(), values.len());
+        assert_eq!(unbounded.value_count(), values.len());
 
         // ... but a budget that only fits the producer's own bounds leaves room for a few
         // literals, so the count bound derived from it refuses the list outright.
@@ -2109,7 +2035,7 @@ mod remote_membership_tests {
         // form: the key list exists, it just does not fit this budget.
         assert!(
             matches!(
-                RemoteMembership::from_lookup(lookup, budget),
+                remote_membership(lookup, budget),
                 Err(MembershipRefusal::OverBudget { build_keys }) if build_keys == values.len()
             ),
             "an over-large build key list must be refused as over budget"
@@ -2281,7 +2207,10 @@ mod remote_membership_tests {
 
     #[tokio::test]
     async fn unsupported_float_composite_and_dictionary_keys_keep_only_safe_conjuncts() {
-        // Float64 keys: the key-list accessor only exposes a single `Utf8` column.
+        // Float64 keys: the key-list accessor only exposes a single `Utf8` column. The
+        // merged producer is `global bounds AND routed lookup`, so retention keeps the
+        // bounds DataFusion published and drops only the membership: no `IN` reaches the
+        // wire, and nothing is rewritten into `true`.
         let float_schema = one_column_schema("k", DataType::Float64);
         let float_on = key("k", 0);
         let float_filter = run_real_hash_join(
@@ -2305,20 +2234,11 @@ mod remote_membership_tests {
             vec![(Arc::clone(&float_on), Arc::clone(&float_on))],
         )
         .await;
-        assert!(has_expr::<HashTableLookupExpr>(&float_filter.expr));
-        // The partitioned producer publishes a per-partition `CASE`, so the only
-        // top-level conjunct carries the membership and there is nothing safe to keep:
-        // the predicate is reported as unsupported instead of becoming `true`.
-        assert_unsupported(
-            DynFilterPayload::from_datafusion_expr(
-                &float_filter.expr,
-                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-            )
-            .unwrap_err(),
-        );
+        assert_only_bounds(&float_filter);
 
         // Composite (two-column) keys: not a single-column membership. Both columns
-        // take part in the hash partitioning, exactly like a real two-key join.
+        // take part in the hash partitioning, exactly like a real two-key join, and both
+        // keep their bounds while the merged lookup is dropped.
         let composite_schema = Arc::new(Schema::new(vec![
             Field::new("trace_id", DataType::Utf8, true),
             Field::new("host", DataType::Utf8, true),
@@ -2348,17 +2268,10 @@ mod remote_membership_tests {
             composite_on,
         )
         .await;
-        assert!(has_expr::<HashTableLookupExpr>(&composite_filter.expr));
-        // Same per-partition `CASE` shape as the float case: unsupported, not `true`.
-        assert_unsupported(
-            DynFilterPayload::from_datafusion_expr(
-                &composite_filter.expr,
-                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-            )
-            .unwrap_err(),
-        );
+        assert_only_bounds(&composite_filter);
 
-        // Dictionary keys: not a plain `Utf8` key column.
+        // Dictionary keys: not a plain `Utf8` key column either. The same
+        // `bounds AND lookup` shape keeps the bounds and drops only the membership.
         let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let dict_schema = one_column_schema("trace_id", dict_type);
         let dict_on = key("trace_id", 0);
@@ -2375,26 +2288,7 @@ mod remote_membership_tests {
             vec![(Arc::clone(&dict_on), Arc::clone(&dict_on))],
         )
         .await;
-        assert!(has_expr::<HashTableLookupExpr>(&dict_filter.expr));
-        let decoded = decode(
-            &dict_filter.expr,
-            &dict_filter.probe_schema,
-            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-        );
-        // Dictionary keys are not a plain `Utf8` key column either. This producer shape
-        // is a flat `bounds AND lookup`, so retention keeps the bounds conjunct that
-        // DataFusion itself published and drops only the membership.
-        let display = decoded.to_string();
-        assert!(!has_expr::<HashTableLookupExpr>(&decoded), "{display}");
-        assert!(!has_expr::<InListExpr>(&decoded), "{display}");
-        assert!(
-            display.contains(">="),
-            "lower bound must survive: {display}"
-        );
-        assert!(
-            display.contains("<="),
-            "upper bound must survive: {display}"
-        );
+        assert_only_bounds(&dict_filter);
     }
 
     #[tokio::test]
@@ -2437,9 +2331,9 @@ mod remote_membership_tests {
     }
 
     #[tokio::test]
-    async fn over_budget_membership_case_is_a_size_refusal() {
+    async fn over_budget_merged_membership_is_a_size_refusal() {
         let schema = one_column_schema("trace_id", DataType::Utf8);
-        // Long values so the membership lists dominate the payload.
+        // Long values so the merged membership dominates the payload.
         let long = "t".repeat(256);
         let values = (0..24)
             .map(|i| format!("{long}-{i:02}"))
@@ -2457,25 +2351,41 @@ mod remote_membership_tests {
             vec![(Arc::clone(&trace_id), Arc::clone(&trace_id))],
         )
         .await;
-        assert!(has_expr::<HashTableLookupExpr>(&filter.expr));
+        assert_merged_producer(&filter.expr);
+        let lookup = find_expr::<HashTableLookupExpr>(&filter.expr).expect("real merged lookup");
+        let lookup = lookup.downcast_ref::<HashTableLookupExpr>().unwrap();
 
-        // The real payload budget carries all three branch memberships exactly.
-        let decoded = decode(
-            &filter.expr,
-            &filter.probe_schema,
-            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        // A budget that only fits the producer's own bounds leaves room for a few short
+        // literals at most, so the merged membership is refused as a whole.
+        let bounds = conjunction(
+            split_conjunction(&filter.expr)
+                .into_iter()
+                .filter(|conjunct| !has_expr::<HashTableLookupExpr>(conjunct))
+                .cloned()
+                .collect::<Vec<_>>(),
         );
-        assert_eq!(in_lists(&decoded).len(), 3);
-        let case = decoded.downcast_ref::<CaseExpr>().expect("CASE preserved");
-        assert_eq!(case.when_then_expr().len(), 3);
+        let budget = encode_physical_expr_to_bytes(&bounds).unwrap().len();
+        // The budget is charged once for the whole merged list: the refusal reports the
+        // accumulated build-key count of every partition, not one partition's count.
+        assert!(
+            matches!(
+                remote_membership(lookup, budget),
+                Err(MembershipRefusal::OverBudget { build_keys }) if build_keys == values.len()
+            ),
+            "the merged build-key list must be refused as over budget"
+        );
 
-        // The whole predicate is one top-level `CASE` conjunct that carries the
-        // membership, so a budget that only fits `true` has nothing safe to keep:
-        // membership is never rewritten inside `CASE` and the payload is an explicit
-        // error instead of an always-true filter. The predicates *are* representable, they
-        // only do not fit, so the refusal is a size one and not "no wire form".
+        // The bounds are still shippable on their own, and no part of the membership is
+        // rewritten into the payload: the refusal is a size one, not "no wire form".
+        let decoded = decode(&filter.expr, &filter.probe_schema, budget);
+        assert_has_bounds(&decoded);
+        assert!(!has_expr::<HashTableLookupExpr>(&decoded), "{decoded}");
+        assert!(!has_expr::<InListExpr>(&decoded), "{decoded}");
+
+        // A budget that fits neither the bounds nor the membership is an explicit size
+        // error instead of an always-true filter.
         let true_size = encode_physical_expr_to_bytes(&lit(true)).unwrap().len();
-        assert!(true_size < REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
+        assert!(true_size < budget);
         assert_too_large(
             DynFilterPayload::from_datafusion_expr(&filter.expr, true_size).unwrap_err(),
         );
@@ -2520,8 +2430,12 @@ mod remote_membership_tests {
         .await;
         let max = REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES;
 
+        // The producer being recovered is one merged routed lookup under global bounds.
+        assert_merged_producer(&filter.expr);
+
         // The recovered payload decodes with the default extension codec, which rejects
         // every expression variant it does not know: a new wire variant would fail here.
+        // The whole merged membership is carried by the existing `InList` node alone.
         let payload = DynFilterPayload::from_datafusion_expr(&filter.expr, max).unwrap();
         let bytes = match &payload {
             DynFilterPayload::Datafusion(bytes) => bytes.clone(),
@@ -2529,19 +2443,13 @@ mod remote_membership_tests {
         let decoded = payload
             .decode_datafusion_expr(&TaskContext::default(), &filter.probe_schema, max)
             .unwrap();
-        assert_eq!(in_lists(&decoded).len(), 3);
-        assert_eq!(
-            hash_seed(
-                filter
-                    .expr
-                    .downcast_ref::<CaseExpr>()
-                    .unwrap()
-                    .expr()
-                    .unwrap()
-            ),
-            hash_seed(decoded.downcast_ref::<CaseExpr>().unwrap().expr().unwrap()),
-            "HashExpr routing seed must survive the wire"
-        );
+        assert!(!has_expr::<HashTableLookupExpr>(&decoded), "{decoded}");
+        assert_has_bounds(&decoded);
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1, "one merged membership list: {decoded}");
+        let mut recovered = in_list_values(&lists[0]);
+        recovered.sort();
+        assert_eq!(recovered, values);
 
         // Receivers still accept a plain `true` payload: an older sender could publish one,
         // and a producer may legitimately publish `true` itself. This transport no longer
