@@ -469,8 +469,7 @@ mod test {
         )
         .unwrap();
 
-        let flight_data =
-            batches_to_flight_data(&schema, vec![batch1.clone(), batch2.clone()]).unwrap();
+        let flight_data = batches_to_flight_data(&schema, [&batch1, &batch2]).unwrap();
         assert_eq!(flight_data.len(), 3);
         let [d1, d2, d3] = flight_data.as_slice() else {
             unreachable!()

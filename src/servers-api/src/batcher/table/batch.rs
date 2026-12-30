@@ -153,12 +153,7 @@ mod tests {
         let different = batch("b", vec![4]);
         assert!(combine_batches([&first, &different]).is_err());
         let schema = first.schema();
-        let metadata = Schema::new_with_metadata(
-            schema.fields().clone(),
-            [("version".to_string(), "2".to_string())]
-                .into_iter()
-                .collect(),
-        );
+        let metadata = Schema::new_with_metadata(schema.fields().clone(), [("version", "2")]);
         let changed = RecordBatch::try_new(Arc::new(metadata), first.columns().to_vec()).unwrap();
         assert!(combine_batches([&first, &changed]).is_err());
     }

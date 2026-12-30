@@ -994,9 +994,7 @@ mod tests {
             if changed_schema {
                 let schema = ArrowSchema::new_with_metadata(
                     batch.schema().fields().clone(),
-                    [("test_version".to_string(), "2".to_string())]
-                        .into_iter()
-                        .collect(),
+                    [("test_version", "2")],
                 );
                 batch = RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap();
             }
