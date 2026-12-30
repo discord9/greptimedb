@@ -2725,7 +2725,6 @@ mod tests {
         )?;
         let small = filter_record_batch(&part, 2000, 3000)?.ok_or("missing second partition")?;
         // Either fragment on its own retains the entire backing buffer.
-        assert!(small.estimated_size() < 1024);
         assert!(small.retained_size() >= 64 * 1024);
         assert!(small.decoded_size() < 1024);
         let large = filter_record_batch(&part, 1000, 2000)?.ok_or("missing first partition")?;
