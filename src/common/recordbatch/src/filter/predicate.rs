@@ -21,9 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use datafusion_common::ScalarValue;
-use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
+use datafusion_common::arrow::array::{ArrayRef, AsArray, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::arrow::compute::kernels::cmp;
+use datafusion_common::arrow::compute::take;
 use datafusion_common::cast::as_string_array;
 use datafusion_expr::{Expr, Operator};
 use datafusion_physical_expr::PhysicalExpr;
@@ -432,27 +433,20 @@ impl InList {
             return Ok(BooleanArray::from(vec![self.contains(&value)?]));
         }
 
-        // A dictionary batch keeps its own type in the batch schema; the static filter unwraps it
-        // and gathers the value mask through the keys.
-        let schema = match array.data_type() {
-            data_type if data_type == self.value_type() => self.schema.clone(),
-            DataType::Dictionary(_, value_type) if **value_type == *self.value_type() => {
-                Arc::new(Schema::new(vec![Field::new(
-                    IN_LIST_COLUMN,
-                    array.data_type().clone(),
-                    true,
-                )]))
-            }
-            data_type => {
-                return Err(ArrowError::CastError(format!(
-                    "Cannot evaluate an IN list of {:?} on a batch of {data_type:?}",
-                    self.value_type()
-                )))
-                .context(ArrowComputeSnafu);
-            }
-        };
+        // DataFusion selects its dictionary adapter from the schema at construction.
+        // Our filter is built for plain values, so probe those once and gather by key.
+        if let Some(dict) = array.as_any_dictionary_opt() {
+            let mask = self.evaluate_values(Arc::clone(dict.values()))?;
+            let matched = take(&mask, dict.keys(), None).context(ArrowComputeSnafu)?;
+            return Ok(matched.as_boolean().clone());
+        }
+        self.evaluate_values(array.slice(0, len))
+    }
+
+    fn evaluate_values(&self, values: ArrayRef) -> Result<BooleanArray> {
+        let len = values.len();
         let batch =
-            RecordBatch::try_new(schema, vec![array.slice(0, len)]).context(ArrowComputeSnafu)?;
+            RecordBatch::try_new(self.schema.clone(), vec![values]).context(ArrowComputeSnafu)?;
         let matched = self
             .expr
             .evaluate(&batch)
@@ -1021,6 +1015,15 @@ mod tests {
                 ])),
             )) as ArrayRef),
             &[utf8("eth0"), utf8("eth0"), utf8("absent"), utf8("")],
+        );
+        let dictionary = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![Some(0), Some(1), None, Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec![Some("eth0"), None])),
+        );
+        assert_in_list_matches_per_literal(
+            "sliced dictionary with null keys and null values",
+            &(Arc::new(dictionary.slice(1, 3)) as ArrayRef),
+            &[utf8("eth0"), utf8("lo")],
         );
         assert_in_list_matches_per_literal(
             "dictionary int8 keys",
