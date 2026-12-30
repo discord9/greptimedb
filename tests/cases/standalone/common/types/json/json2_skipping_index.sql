@@ -185,6 +185,6 @@ ADMIN COMPACT_TABLE('json2_skipping_evolution', 'swcs', '86400');
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 43.0;
+EXPLAIN ANALYZE VERBOSE SELECT ts, json_get(j, '$.n') FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 43.0;
 SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 42.0 ORDER BY ts;
 DROP TABLE json2_skipping_evolution;

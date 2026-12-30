@@ -519,7 +519,7 @@ ADMIN COMPACT_TABLE('json2_skipping_evolution', 'swcs', '86400');
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 43.0;
+EXPLAIN ANALYZE VERBOSE SELECT ts, json_get(j, '$.n') FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 43.0;
 
 +-+-+-+
 | stage | node | plan_|
@@ -527,7 +527,8 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_evolution WHERE json_get(j
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: json_get(j@1, $.n, NULL) = 43, projection=[ts@0] metrics=REDACTED_|
+| 1_| 0_|_ProjectionExec: expr=[ts@0 as ts, json_get(j@1, $.n, NULL) as json_get(json2_skipping_evolution.j,Utf8("$.n"),Float64(NULL))] metrics=REDACTED_|
+|_|_|_FilterExec: json_get(j@1, $.n, NULL) = 43 metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "j"], "filters": ["json_get(j, Utf8(\"$.n\"), Float64(NULL)) = Float64(43)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"j":{"n":"F64"}}, "files": [{"file_id":"REDACTED","level":1,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_bloom_filtered":4} metrics=REDACTED |
 |_|_|_|

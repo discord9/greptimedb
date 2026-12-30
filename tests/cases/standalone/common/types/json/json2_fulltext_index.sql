@@ -268,7 +268,7 @@ SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, '错误') 
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, '错误');
+EXPLAIN ANALYZE VERBOSE SELECT ts, j.message FROM json2_fulltext_evolution WHERE matches_term(j.message, '错误');
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE json2_fulltext_evolution;
 SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, 'error') ORDER BY ts;
