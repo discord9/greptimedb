@@ -96,7 +96,7 @@ mod tests {
 
         let mut column_index = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
         for page in 0..3u8 {
-            column_index.append(false, vec![page; 4096], vec![page + 1; 4096], 0);
+            column_index.append(false, vec![page; 4096], vec![page + 1; 4096], 0, None);
         }
         let metadata = ParquetMetaDataBuilder::new(file_metadata)
             .set_column_index(Some(vec![vec![column_index.build().unwrap()]]))

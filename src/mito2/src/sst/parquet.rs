@@ -851,6 +851,191 @@ mod tests {
         }
     }
 
+    // GreptimeDB v1.0.0-beta.1 (parquet-rs 56.2.0), flushed after inserting
+    // 1.0 and NaN into v DOUBLE. Its min/max cover only the finite value.
+    #[test]
+    fn test_legacy_sst_missing_nan_count() {
+        let bytes = Bytes::from_static(include_bytes!("../../test-data/legacy-float-nan.parquet"));
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let stats = builder
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .statistics()
+            .unwrap();
+        assert_eq!(stats.nan_count_opt(), None);
+        let parquet::file::statistics::Statistics::Double(stats) = stats else {
+            panic!("expected double statistics");
+        };
+        assert_eq!(stats.min_opt(), Some(&1.0));
+        assert_eq!(stats.max_opt(), Some(&1.0));
+        let batch = builder.build().unwrap().next().unwrap().unwrap();
+        let values = batch
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.null_count(), 0);
+        assert_eq!(values.value(0), 1.0);
+        assert!(values.value(1).is_nan());
+    }
+
+    #[tokio::test]
+    async fn test_native_nan_statistics() {
+        use crate::memtable::bulk::part::{BulkPart, BulkPartEncodeMetrics, BulkPartEncoder};
+
+        // Each four-row chunk becomes a separate row group, including the all-null one.
+        let values = vec![
+            Some(1.0),
+            Some(-0.0),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1.0),
+            Some(f64::NAN),
+            None,
+            Some(-f64::NAN),
+            Some(f64::NAN),
+            Some(f64::NAN),
+            Some(f64::NAN),
+            Some(f64::NAN),
+            None,
+            None,
+            None,
+            None,
+        ];
+        let mut region = sst_region_metadata();
+        region.column_metadatas[2].column_schema =
+            ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true);
+        let metadata = Arc::new(
+            RegionMetadataBuilder::from_existing(region)
+                .build()
+                .unwrap(),
+        );
+        let schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let mut columns = new_record_batch_by_range(&["a", "b"], 0, values.len())
+            .columns()
+            .to_vec();
+        columns[2] = Arc::new(Float64Array::from(values));
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        for encoding in [
+            FloatFieldEncoding::Default,
+            FloatFieldEncoding::ByteStreamSplit,
+        ] {
+            let check = |bytes: Bytes, writer: &str| {
+                let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                    .with_page_index_policy(PageIndexPolicy::Required);
+                let reader =
+                    ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options).unwrap();
+                let meta = reader.metadata();
+                assert_eq!(meta.num_row_groups(), 4);
+                let field = meta
+                    .file_metadata()
+                    .schema_descr()
+                    .columns()
+                    .iter()
+                    .position(|c| c.name() == "field_0")
+                    .unwrap();
+                for (rg, (count, nulls)) in [(Some(0), 0), (Some(2), 1), (Some(4), 0), (None, 4)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let chunk = meta.row_group(rg).column(field);
+                    let stats = chunk.statistics().unwrap();
+                    assert_eq!(stats.null_count_opt(), Some(nulls));
+                    assert_eq!(
+                        stats.nan_count_opt(),
+                        count,
+                        "{writer} {encoding:?} group {rg}"
+                    );
+                    let index = &meta.column_index().unwrap()[rg][field];
+                    assert_eq!(
+                        index.nan_counts().unwrap().as_slice(),
+                        &[count.unwrap_or(0) as i64],
+                        "{writer} {encoding:?} group {rg}"
+                    );
+                    if rg == 1 {
+                        assert_eq!(
+                            chunk.dictionary_page_offset().is_some(),
+                            encoding == FloatFieldEncoding::Default
+                        );
+                    }
+                }
+            };
+            for encode_parallelism in [1, 3] {
+                let handle = sst_file_handle(0, 15);
+                let file_path = FixedPathProvider {
+                    region_file_id: handle.file_id(),
+                };
+                let path = file_path.build_sst_file_path(handle.file_id());
+                let mut metrics = Metrics::new(WriteType::Flush);
+                let mut writer = ParquetWriter::new_with_object_store(
+                    store.clone(),
+                    metadata.clone(),
+                    IndexConfig::default(),
+                    NoopIndexBuilder,
+                    file_path,
+                    &mut metrics,
+                )
+                .await;
+                let opts = WriteOptions {
+                    row_group_size: 4,
+                    encode_parallelism,
+                    float_field_encoding: encoding,
+                    ..Default::default()
+                };
+                writer
+                    .write_all_flat(
+                        new_flat_source_from_record_batches(vec![batch.clone()]),
+                        None,
+                        &opts,
+                    )
+                    .await
+                    .unwrap();
+                check(
+                    store.read(&path).await.unwrap().to_bytes(),
+                    if encode_parallelism == 1 {
+                        "serial"
+                    } else {
+                        "parallel"
+                    },
+                );
+            }
+            let encoder =
+                BulkPartEncoder::new_with_float_field_encoding(metadata.clone(), 4, encoding)
+                    .unwrap();
+            let part = BulkPart {
+                batch: batch.clone(),
+                min_timestamp: 0,
+                max_timestamp: 15,
+                sequence: 1000,
+                min_sequence: 1000,
+                timestamp_index: time_index_column_index(batch.num_columns()),
+                raw_data: None,
+            };
+            let encoded = encoder.encode_part(&part).unwrap().unwrap();
+            check(encoded.parquet_part().unwrap().data.clone(), "bulk");
+            let encoded = encoder
+                .encode_record_batch_iter(
+                    Box::new([Ok(batch.slice(0, 6)), Ok(batch.slice(6, 10))].into_iter()),
+                    batch.schema(),
+                    0,
+                    15,
+                    1000..=1000,
+                    &mut BulkPartEncodeMetrics::default(),
+                )
+                .unwrap()
+                .unwrap();
+            check(
+                encoded.parquet_part().unwrap().data.clone(),
+                "bulk iterator",
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_parallel_encoding_writes_identical_file() {
         let mut env = TestEnv::new().await;
