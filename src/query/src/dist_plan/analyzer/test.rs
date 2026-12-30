@@ -115,7 +115,7 @@ fn ordinary_encodable_plan_reports_encodability() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .build()
         .unwrap();
@@ -552,7 +552,7 @@ fn frontend_only_histogram_folds_stay_above_merge_scan() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(table),
     )));
-    let input = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let input = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .build()
         .unwrap();
@@ -621,7 +621,7 @@ fn unencodable_unnest_stays_above_merge_scan() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             col("pk1"),
@@ -853,7 +853,7 @@ fn dictionary_literals_are_unwrapped_before_pushdown() {
         ),
         None,
     );
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .filter(col("pk1").eq(literal))
         .unwrap()
@@ -943,7 +943,7 @@ fn like_filters_are_pushed_down() {
             like(false, "100!% done", Some('!'), false),
         ),
     ] {
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
             .unwrap()
             .filter(predicate.clone())
             .unwrap()
@@ -1000,7 +1000,7 @@ fn expand_proj_sort_proj() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![col("number"), col("pk1"), col("pk2"), col("pk3")])
         .unwrap()
@@ -1047,7 +1047,7 @@ fn expand_proj_sort_partial_proj() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![col("number"), col("pk1"), col("pk2"), col("pk3")])
         .unwrap()
@@ -1094,7 +1094,7 @@ fn expand_sort_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1130,7 +1130,7 @@ fn expand_sort_alias_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1169,7 +1169,7 @@ fn expand_sort_alias_conflict_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1212,14 +1212,14 @@ fn expand_fallback_scalar_subquery() {
         DfTableProviderAdapter::new(test_table),
     )));
     // SELECT max(number) FROM t
-    let subquery = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let subquery = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
         .build()
         .unwrap();
     // The alias conflicts with the sort key, so the normal push down fails.
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1282,7 +1282,7 @@ fn expand_sort_alias_conflict_but_not_really_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1322,7 +1322,7 @@ fn expand_limit_sort() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .limit(0, Some(10))
         .unwrap()
@@ -1355,7 +1355,7 @@ fn expand_sort_limit_sort() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1402,7 +1402,7 @@ fn expand_proj_step_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![col("number")])
         .unwrap()
@@ -1437,7 +1437,7 @@ fn expand_proj_alias_fake_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             col("number"),
@@ -1481,7 +1481,7 @@ fn expand_proj_alias_aliased_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             col("number"),
@@ -1525,7 +1525,7 @@ fn expand_expr_over_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(
             vec![substring(col("pk1"), lit(1i64), lit(1i64)), col("pk2")],
@@ -1561,7 +1561,7 @@ fn expand_part_col_aggr_step_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
         .unwrap()
@@ -1594,7 +1594,7 @@ fn expand_step_aggr_step_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
@@ -1627,7 +1627,7 @@ fn expand_part_col_aggr_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
         .unwrap()
@@ -1671,7 +1671,7 @@ fn expand_step_aggr_proj() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1")], vec![min(col("number"))])
         .unwrap()
@@ -1706,7 +1706,7 @@ fn expand_complex_col_req_sort_pql() {
         DfTableProviderAdapter::new(test_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .sort(vec![
             col("pk1").sort(true, false),
@@ -1768,7 +1768,7 @@ fn expand_proj_sort_step_aggr_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1809,7 +1809,7 @@ fn expand_proj_sort_limit_step_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
@@ -1851,7 +1851,7 @@ fn expand_proj_limit_step_aggr_sort() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![Expr::Column(Column::new(
             Some(TableReference::bare("t")),
@@ -1892,7 +1892,7 @@ fn expand_proj_sort_part_col_aggr_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk3").sort(true, false)])
         .unwrap()
@@ -1934,7 +1934,7 @@ fn expand_proj_sort_limit_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("pk3").sort(true, false)])
         .unwrap()
@@ -1976,7 +1976,7 @@ fn expand_proj_part_col_aggr_limit_sort() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
@@ -2018,7 +2018,7 @@ fn expand_proj_part_col_aggr_sort_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
@@ -2060,7 +2060,7 @@ fn test_simplify_select_now_expression() {
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone()));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .project(vec![now()])
         .unwrap()
@@ -2111,21 +2111,19 @@ fn sibling_merge_scans_have_unique_remote_dyn_filter_producer_ids() {
         DfTableProviderAdapter::new(right_table),
     )));
 
-    let left_sorted =
-        LogicalPlanBuilder::scan_with_filters("left_table", left_source, None, vec![])
-            .unwrap()
-            .sort(vec![col("pk1").sort(true, false)])
-            .unwrap()
-            .build()
-            .unwrap();
+    let left_sorted = LogicalPlanBuilder::scan("left_table", left_source, None)
+        .unwrap()
+        .sort(vec![col("pk1").sort(true, false)])
+        .unwrap()
+        .build()
+        .unwrap();
 
-    let right_sorted =
-        LogicalPlanBuilder::scan_with_filters("right_table", right_source, None, vec![])
-            .unwrap()
-            .sort(vec![col("pk1").sort(true, false)])
-            .unwrap()
-            .build()
-            .unwrap();
+    let right_sorted = LogicalPlanBuilder::scan("right_table", right_source, None)
+        .unwrap()
+        .sort(vec![col("pk1").sort(true, false)])
+        .unwrap()
+        .build()
+        .unwrap();
 
     let plan = LogicalPlanBuilder::from(left_sorted)
         .cross_join(right_sorted)
@@ -2277,11 +2275,11 @@ fn pre_merge_scan_optimizer_eliminates_projected_false_filter() {
         DfTableProviderAdapter::new(right_table),
     )));
 
-    let left = LogicalPlanBuilder::scan_with_filters("i1", left_source, None, vec![])
+    let left = LogicalPlanBuilder::scan("i1", left_source, None)
         .unwrap()
         .build()
         .unwrap();
-    let right = LogicalPlanBuilder::scan_with_filters("i2", right_source, None, vec![])
+    let right = LogicalPlanBuilder::scan("i2", right_source, None)
         .unwrap()
         .build()
         .unwrap();
@@ -2311,7 +2309,7 @@ fn test_simplify_now_expression() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .build()
         .unwrap();
@@ -2332,7 +2330,7 @@ fn test_simplify_now_expression() {
     //   Aggregate: groupBy=[[my_table.b]], aggr=[[count(my_table.ts) AS count(Int64(1))]]
     //     Filter: CAST(my_table.ts AS Timestamp(Millisecond, Some("+00:00"))) <= CAST(now() - IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 2700000000000 }") AS Timestamp(Millisecond, Some("+00:00")))
     //       TableScan: my_table
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .filter(filter_expr)
         .unwrap()
@@ -2368,7 +2366,7 @@ fn expand_proj_limit_part_col_aggr_sort() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
@@ -2413,7 +2411,7 @@ fn expand_proj_limit_sort_part_col_aggr() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
@@ -2459,7 +2457,7 @@ fn expand_step_aggr_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1")], vec![min(col("number"))])
         .unwrap()
@@ -2492,7 +2490,7 @@ fn expand_step_aggr_avg_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1")], vec![avg(col("number"))])
         .unwrap()
@@ -2525,7 +2523,7 @@ fn expand_step_aggr_count_wildcard_and_time_index() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(
             Vec::<Expr>::new(),
@@ -2573,7 +2571,7 @@ fn expand_step_aggr_count_wildcard_and_cast_time_index() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(
             Vec::<Expr>::new(),
@@ -2621,7 +2619,7 @@ fn expand_part_col_aggr_limit() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![col("pk1"), col("pk2")], vec![min(col("number"))])
         .unwrap()
@@ -2652,7 +2650,7 @@ fn transform_aggregator() {
         DfTableProviderAdapter::new(numbers_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![avg(col("number"))])
         .unwrap()
@@ -2715,7 +2713,7 @@ fn transform_distinct_order() {
         DfTableProviderAdapter::new(numbers_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .distinct()
         .unwrap()
@@ -2745,7 +2743,7 @@ fn transform_single_limit() {
         DfTableProviderAdapter::new(numbers_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .limit(0, Some(1))
         .unwrap()
@@ -2773,14 +2771,14 @@ fn transform_unalighed_join_with_alias() {
         DfTableProviderAdapter::new(right),
     )));
 
-    let right_plan = LogicalPlanBuilder::scan_with_filters("t", right_source, None, vec![])
+    let right_plan = LogicalPlanBuilder::scan("t", right_source, None)
         .unwrap()
         .alias("right")
         .unwrap()
         .build()
         .unwrap();
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", left_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", left_source, None)
         .unwrap()
         .join_on(
             right_plan,
@@ -2821,7 +2819,7 @@ fn transform_subquery_sort_alias() {
         DfTableProviderAdapter::new(test_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .alias("a")
         .unwrap()
@@ -2852,7 +2850,7 @@ fn transform_sort_subquery_alias() {
         DfTableProviderAdapter::new(test_table),
     )));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .sort(vec![col("t.number").sort(true, false)])
         .unwrap()
@@ -2881,17 +2879,16 @@ fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let subquery_plan =
-        LogicalPlanBuilder::scan_with_filters("inner", table_source.clone(), None, vec![])
-            .unwrap()
-            .build()
-            .unwrap();
+    let subquery_plan = LogicalPlanBuilder::scan("inner", table_source.clone(), None)
+        .unwrap()
+        .build()
+        .unwrap();
     let subquery = Subquery {
         subquery: Arc::new(subquery_plan),
         outer_ref_columns: Default::default(),
         spans: Default::default(),
     };
-    let outer_plan = LogicalPlanBuilder::scan_with_filters("outer", table_source, None, vec![])
+    let outer_plan = LogicalPlanBuilder::scan("outer", table_source, None)
         .unwrap()
         .filter(Expr::Exists(Exists {
             subquery,
@@ -2916,7 +2913,7 @@ fn subquery_over_an_extension_projects_its_mixed_case_field() {
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(test_table),
     )));
-    let inner = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let inner = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .project(vec![col("pk1").alias("Tag"), col("pk2").alias("tag")])
         .unwrap()
@@ -2963,7 +2960,7 @@ fn date_bin_ts_group_by() {
             col("ts"),
         ],
     ));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(vec![date_bin_call], vec![min(col("number"))])
         .unwrap()
@@ -2993,7 +2990,7 @@ fn ignore_nulls_aggregate_stays_on_frontend() {
     let source = Arc::new(DefaultTableSource::new(Arc::new(
         DfTableProviderAdapter::new(table),
     )));
-    let input = LogicalPlanBuilder::scan_with_filters("t", source, None, vec![])
+    let input = LogicalPlanBuilder::scan("t", source, None)
         .unwrap()
         .build()
         .unwrap();
@@ -3072,7 +3069,7 @@ fn test_last_value_order_by() {
         .unwrap(),
     ));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .aggregate(
             Vec::<Expr>::new(),
@@ -3128,7 +3125,7 @@ fn test_last_value_no_order_by() {
         .unwrap(),
     ));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, None)
         .unwrap()
         .aggregate(
             Vec::<Expr>::new(),
@@ -3170,7 +3167,7 @@ fn test_table_scan_projection() {
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source, Some(vec![3]))
         .unwrap()
         .build()
         .unwrap();
@@ -3194,7 +3191,7 @@ fn test_table_scan_cast_projection_pushdown() {
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
 
-    let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
+    let scan = LogicalPlanBuilder::scan("t", table_source, Some(vec![3]))
         .unwrap()
         .build()
         .unwrap();
@@ -3233,7 +3230,7 @@ fn test_cast_filter_simplified_after_pushdown() {
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
 
-    let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
+    let scan = LogicalPlanBuilder::scan("t", table_source, Some(vec![3]))
         .unwrap()
         .build()
         .unwrap();
@@ -3283,13 +3280,13 @@ fn test_join_side_local_filter_pushdown_into_merge_scan() {
         DfTableProviderAdapter::new(right_table),
     )));
 
-    let right_plan = LogicalPlanBuilder::scan_with_filters("t2", right_source, None, vec![])
+    let right_plan = LogicalPlanBuilder::scan("t2", right_source, None)
         .unwrap()
         .build()
         .unwrap();
 
     // Plan: Filter -> Join -> TableScan(left), TableScan(right)
-    let plan = LogicalPlanBuilder::scan_with_filters("t1", left_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t1", left_source, None)
         .unwrap()
         .join_on(
             right_plan,
@@ -3356,12 +3353,12 @@ fn test_left_join_left_side_filter_pushdown_into_merge_scan() {
         DfTableProviderAdapter::new(right_table),
     )));
 
-    let right_plan = LogicalPlanBuilder::scan_with_filters("t2", right_source, None, vec![])
+    let right_plan = LogicalPlanBuilder::scan("t2", right_source, None)
         .unwrap()
         .build()
         .unwrap();
 
-    let plan = LogicalPlanBuilder::scan_with_filters("t1", left_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t1", left_source, None)
         .unwrap()
         .join_on(
             right_plan,
@@ -3409,7 +3406,7 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
         DfTableProviderAdapter::new(right_table),
     )));
 
-    let right_plan = LogicalPlanBuilder::scan_with_filters("t2", right_source, None, vec![])
+    let right_plan = LogicalPlanBuilder::scan("t2", right_source, None)
         .unwrap()
         .build()
         .unwrap();
@@ -3417,7 +3414,7 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
     // Plan: Filter(t1.pk1 = t2.pk2) -> Join(t1.number = t2.number) -> ...
     // The filter involves columns from both tables, so PushDownFilter should
     // keep it as a join filter (not push into a single side's scan).
-    let plan = LogicalPlanBuilder::scan_with_filters("t1", left_source, None, vec![])
+    let plan = LogicalPlanBuilder::scan("t1", left_source, None)
         .unwrap()
         .join_on(
             right_plan,
@@ -3474,7 +3471,7 @@ fn scheduled_now_yields_stable_literal_in_remote_plan() {
 
     // Build a plan with `now()` in filter and both `now()` and its
     // `current_timestamp()` alias in projection.
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source.clone(), None)
         .unwrap()
         .filter(binary_expr(now(), Operator::LtEq, col("ts")))
         .unwrap()
@@ -3622,14 +3619,14 @@ fn expand_nested_scalar_subquery() {
     };
 
     // Innermost: SELECT max(t.number) FROM t
-    let innermost = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
+    let innermost = LogicalPlanBuilder::scan("t", table_source(), None)
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
         .build()
         .unwrap();
     // Middle: SELECT max(t.number) FROM t WHERE t.number > (<innermost>)
-    let middle = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
+    let middle = LogicalPlanBuilder::scan("t", table_source(), None)
         .unwrap()
         .filter(col("number").gt(Expr::ScalarSubquery(Subquery {
             subquery: Arc::new(innermost),
@@ -3642,7 +3639,7 @@ fn expand_nested_scalar_subquery() {
         .build()
         .unwrap();
     // Outermost projection: SELECT (<middle>) AS m FROM t
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
+    let plan = LogicalPlanBuilder::scan("t", table_source(), None)
         .unwrap()
         .project(vec![
             Expr::ScalarSubquery(Subquery {

@@ -220,7 +220,7 @@ impl TableProvider for DummyTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        _projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1484,6 +1484,151 @@ fn test_state_struct_array_keeps_child_order() {
             .value(0),
         20
     );
+}
+
+#[tokio::test]
+async fn test_first_last_multiple_orderings_state_matches_declaration() {
+    init_default_ut_logging();
+    let ctx = SessionContext::new();
+    let cases = [
+        (
+            (*datafusion::functions_aggregate::first_last::first_value_udaf()).clone(),
+            "first_value",
+            10_i64,
+            300_i64,
+        ),
+        (
+            (*datafusion::functions_aggregate::first_last::last_value_udaf()).clone(),
+            "last_value",
+            20_i64,
+            100_i64,
+        ),
+    ];
+    for (func, name, expected_value, expected_ts) in cases {
+        let aggr = Aggregate::try_new(
+            Arc::new(dummy_table_scan_with_ts()),
+            vec![],
+            vec![Expr::AggregateFunction(AggregateFunction::new_udf(
+                Arc::new(func),
+                vec![Expr::Column(Column::new_unqualified("number"))],
+                false,
+                None,
+                vec![
+                    datafusion_expr::expr::Sort::new(
+                        Expr::Column(Column::new_unqualified("number")),
+                        true,
+                        true,
+                    ),
+                    datafusion_expr::expr::Sort::new(
+                        Expr::Column(Column::new_unqualified("ts")),
+                        false,
+                        true,
+                    ),
+                ],
+                None,
+            ))],
+        )
+        .unwrap();
+        let split = StateMergeHelper::split_aggr_node(aggr).unwrap();
+        let declared = split.lower_state.schema().field(0).data_type().clone();
+        let DataType::Struct(fields) = &declared else {
+            panic!("expected a struct state type, got {declared:?}");
+        };
+        let names = fields
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                format!("{name}[{name}]"),
+                "number".to_string(),
+                "ts".to_string(),
+                format!("{name}[{name}_is_set]"),
+            ]
+        );
+        assert!(fields.iter().all(|field| field.is_nullable()));
+
+        let LogicalPlan::Aggregate(aggregate) = &split.lower_state else {
+            panic!("expected lower state aggregate");
+        };
+        let Expr::AggregateFunction(state_expr) = &aggregate.aggr_expr[0] else {
+            panic!("expected state aggregate function");
+        };
+        let state_wrapper = state_expr
+            .func
+            .inner()
+            .downcast_ref::<StateWrapper>()
+            .unwrap();
+        let input_fields = vec![Arc::new(Field::new("number", DataType::Int64, true))];
+        let internal_fields = state_wrapper
+            .state_fields(datafusion_expr::function::StateFieldsArgs {
+                name: state_wrapper.inner().name(),
+                input_fields: &input_fields,
+                return_field: state_wrapper.inner().return_field(&input_fields).unwrap(),
+                ordering_fields: &state_wrapper.ordering,
+                is_distinct: false,
+            })
+            .unwrap();
+        assert_eq!(internal_fields[1].name(), &format!("{name}[ordering_0]"));
+        assert_eq!(internal_fields[2].name(), &format!("{name}[ordering_1]"));
+
+        let physical = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&split.lower_state, &ctx.state())
+            .await
+            .unwrap();
+        let aggr_exec = physical.downcast_ref::<AggregateExec>().unwrap();
+        let mut accumulator = aggr_exec.aggr_expr()[0].create_accumulator().unwrap();
+        let values = vec![
+            Arc::new(Int64Array::from(vec![Some(20), Some(10), Some(10)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(20), Some(10), Some(10)])) as ArrayRef,
+            Arc::new(TimestampMillisecondArray::from(vec![
+                Some(100),
+                Some(200),
+                Some(300),
+            ])) as ArrayRef,
+        ];
+        accumulator.update_batch(&values).unwrap();
+        let ScalarValue::Struct(state) = accumulator.evaluate().unwrap() else {
+            panic!("expected evaluated state struct");
+        };
+        assert_eq!(state.fields(), fields);
+        assert_eq!(
+            state
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected_value
+        );
+        assert_eq!(
+            state
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected_value
+        );
+        assert_eq!(
+            state
+                .column(2)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap()
+                .value(0),
+            expected_ts
+        );
+        assert!(
+            state
+                .column(3)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .value(0)
+        );
+    }
 }
 
 #[test]

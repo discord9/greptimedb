@@ -114,7 +114,7 @@ fn build_file_meta_view(path: &Path, metadata: &ParquetMetaData) -> FileMetaView
         .flatten()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
-    let offset_index = metadata.offset_index();
+    let page_index = metadata.page_index();
     let row_groups = metadata
         .row_groups()
         .iter()
@@ -125,9 +125,8 @@ fn build_file_meta_view(path: &Path, metadata: &ParquetMetaData) -> FileMetaView
                 .iter()
                 .enumerate()
                 .map(|(column_idx, column)| {
-                    let page_locations = offset_index
-                        .and_then(|index| index.get(row_group_idx))
-                        .and_then(|columns| columns.get(column_idx))
+                    let page_locations = page_index
+                        .and_then(|index| index.offset_index(row_group_idx, column_idx))
                         .map(|index| index.page_locations());
                     let data_pages = page_locations.map(|locations| locations.len());
                     let max_data_page_row_count = page_locations.and_then(|locations| {
@@ -339,6 +338,8 @@ mod tests {
         write_test_parquet(&path, None);
 
         let metadata = load_local_parquet_metadata(&path).unwrap();
+        let metadata = metadata.into_builder().set_page_index(None).build();
+        assert!(metadata.page_index().is_none());
         let view = build_file_meta_view(&path, &metadata);
 
         assert_eq!(view.num_row_groups, 1);
@@ -346,6 +347,10 @@ mod tests {
         assert!(view.row_groups[0].compressed_size > 0);
         assert!(view.row_groups[0].compression_ratio.is_some());
         assert_eq!(view.row_groups[0].columns.len(), 2);
+        for column in &view.row_groups[0].columns {
+            assert_eq!(None, column.data_pages);
+            assert_eq!(None, column.max_data_page_row_count);
+        }
     }
 
     #[test]

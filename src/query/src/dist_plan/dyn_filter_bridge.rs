@@ -615,13 +615,19 @@ mod tests {
         column_index: usize,
     ) -> Arc<DynamicFilterPhysicalExpr> {
         let column = Arc::new(Column::new(column_name, column_index)) as Arc<dyn PhysicalExpr>;
-        let lookup = Arc::new(HashTableLookupExpr::new(
-            vec![Arc::clone(&column)],
-            SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
-            "hash_lookup".to_string(),
-            None,
-        )) as Arc<dyn PhysicalExpr>;
+        let lookup = Arc::new(
+            HashTableLookupExpr::new(
+                vec![Arc::clone(&column)],
+                SeededRandomState::with_seed(0),
+                None,
+                vec![Some(Arc::new(Map::HashMap(Box::new(
+                    JoinHashMapU32::with_capacity(0),
+                ))))],
+                "hash_lookup".to_string(),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
         let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![Arc::clone(&column) as _],
             lit(true) as _,

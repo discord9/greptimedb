@@ -843,7 +843,7 @@ impl MergeScanExec {
             SeriesFrameDeclaration::parse(self.remote_schema.as_ref())
                 .map_err(|error| DataFusionError::Plan(error.to_string()))?;
             let mut metadata = self.arrow_schema.metadata().clone();
-            metadata.insert("greptime.series.ordering".into(), "interleaved".into());
+            metadata.insert("greptime.series.ordering", "interleaved");
             self.arrow_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
                 self.arrow_schema.fields().clone(),
                 metadata,
@@ -1878,7 +1878,7 @@ mod tests {
 
     use arrow::array::{Array, Float64Array, Int64Array, TimestampMillisecondArray};
     use arrow::buffer::{Buffer, ScalarBuffer};
-    use arrow_schema::{DataType as TestArrowDataType, Field, TimeUnit};
+    use arrow_schema::{DataType as TestArrowDataType, Field, Metadata, TimeUnit};
     use async_trait::async_trait;
     use common_base::Plugins;
     use common_error::ext::{ErrorExt, PlainError};
@@ -4925,10 +4925,10 @@ mod tests {
         let mut removed = metadata.clone();
         removed.remove("greptime.series.layout");
         cases.push((metadata.clone(), removed));
-        cases.push((metadata.clone(), StdHashMap::new()));
-        let mut actual_only = StdHashMap::new();
+        cases.push((metadata.clone(), Metadata::new()));
+        let mut actual_only = Metadata::new();
         actual_only.insert("greptime.series.content".to_string(), "raw".to_string());
-        cases.push((StdHashMap::new(), actual_only));
+        cases.push((Metadata::new(), actual_only));
         let mut expected_unknown = metadata.clone();
         expected_unknown.insert("greptime.series.future".to_string(), "v1".to_string());
         cases.push((expected_unknown, metadata.clone()));
@@ -5463,7 +5463,7 @@ mod tests {
             node: Arc::new(raw_metric_source()),
         });
         let mut metadata = source.schema().as_arrow().metadata().clone();
-        metadata.insert("test.frame.producer".into(), "preserve-me".into());
+        metadata.insert("test.frame.producer", "preserve-me");
         let remote = Arc::new(ArrowSchema::new_with_metadata(
             source.schema().as_arrow().fields().clone(),
             metadata,
@@ -5532,10 +5532,7 @@ mod tests {
             assert!(Arc::ptr_eq(&packed.columns()[0], &batches[0].columns()[0]));
         }
         let mut wrong_metadata = remote.metadata().clone();
-        wrong_metadata.insert(
-            "greptime.series.ordering".into(),
-            "read_key_then_time".into(),
-        );
+        wrong_metadata.insert("greptime.series.ordering", "read_key_then_time");
         let wrong = Arc::new(
             Schema::try_from(Arc::new(ArrowSchema::new_with_metadata(
                 remote.fields().clone(),

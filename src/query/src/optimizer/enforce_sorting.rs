@@ -120,8 +120,7 @@ fn merge_sort_partitions(
         Arc::new(sort.clone().with_preserve_partitioning(true)),
     )
     .with_fetch(Some(fetch));
-    let mut limit = GlobalLimitExec::new(Arc::new(merge), 0, Some(fetch));
-    limit.set_required_ordering(Some(sort.expr().clone()));
+    let limit = GlobalLimitExec::new(Arc::new(merge), 0, Some(fetch));
     Ok(Transformed::yes(Arc::new(limit)))
 }
 

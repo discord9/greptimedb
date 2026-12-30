@@ -1375,11 +1375,14 @@ mod test {
             if alias != "ts" {
                 exprs.push(col("ts"));
             }
-            let plan = LogicalPlanBuilder::scan_with_filters(
-                "t",
-                Arc::new(DefaultTableSource::new(provider.clone())),
-                None,
-                vec![term(lower(col("t.k0")))],
+            let plan = LogicalPlanBuilder::table_scan(
+                datafusion_expr::TableScanBuilder::new(
+                    "t",
+                    Arc::new(DefaultTableSource::new(provider.clone())),
+                )
+                .with_filters(vec![term(lower(col("t.k0")))])
+                .build()
+                .unwrap(),
             )
             .unwrap()
             .project(exprs)
@@ -2346,7 +2349,7 @@ mod test {
                         )),
                     ),
                 ],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );
@@ -2513,7 +2516,7 @@ mod test {
                         )),
                     ),
                 ],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );

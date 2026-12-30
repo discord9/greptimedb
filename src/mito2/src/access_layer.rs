@@ -583,7 +583,10 @@ impl AccessLayer {
                         file_id.region_id(),
                         file_id.file_id()
                     );
-                    let page_index_policy = if parquet_metadata.offset_index().is_some() {
+                    let page_index_policy = if parquet_metadata
+                        .page_index()
+                        .is_some_and(|page_index| page_index.has_offset_indexes())
+                    {
                         PageIndexPolicy::Optional
                     } else {
                         PageIndexPolicy::Skip

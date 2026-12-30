@@ -245,12 +245,12 @@ impl TableProvider for DummyTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let mut request = self.scan_request.lock().unwrap().clone();
-        request.projection = projection.cloned();
+        request.projection = projection.map(|p| p.to_vec());
         request.filters = filters.to_vec();
         request.limit = limit;
         let sliced_projection = if self.has_prometheus_metadata_label_query_marker() {

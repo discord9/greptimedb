@@ -22,7 +22,9 @@ use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
+use datafusion_common::ScalarValue;
 use datafusion_expr::expr::Expr;
+use datafusion_expr::{col, lit};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
 use datatypes::vectors::{Int64Vector, TimestampMillisecondVector};
@@ -40,7 +42,7 @@ use crate::{QueryEngineFactory, QueryEngineRef};
 struct MemTableWrapper;
 
 impl MemTableWrapper {
-    pub fn table(table: TableRef, filter: Arc<RwLock<Vec<Expr>>>) -> TableRef {
+    pub fn table(table: TableRef, filter: Arc<RwLock<Option<Vec<Expr>>>>) -> TableRef {
         let table_info = table.table_info();
         let data_source = table.data_source();
         let data_source = Arc::new(DataSourceWrapper {
@@ -54,12 +56,15 @@ impl MemTableWrapper {
 
 struct DataSourceWrapper {
     inner: DataSourceRef,
-    filter: Arc<RwLock<Vec<Expr>>>,
+    filter: Arc<RwLock<Option<Vec<Expr>>>>,
 }
 
 impl DataSource for DataSourceWrapper {
     fn get_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream, BoxedError> {
-        self.filter.write().unwrap().clone_from(&request.filters);
+        self.filter
+            .write()
+            .unwrap()
+            .replace(request.filters.clone());
         self.inner.get_stream(request)
     }
 }
@@ -75,7 +80,7 @@ fn create_test_engine() -> TimeRangeTester {
     ])
     .unwrap();
 
-    let filter = Arc::new(RwLock::new(vec![]));
+    let filter = Arc::new(RwLock::new(None));
     let table = MemTableWrapper::table(
         MemTable::table(
             "m",
@@ -118,20 +123,32 @@ fn create_test_engine() -> TimeRangeTester {
 
 struct TimeRangeTester {
     engine: QueryEngineRef,
-    filter: Arc<RwLock<Vec<Expr>>>,
+    filter: Arc<RwLock<Option<Vec<Expr>>>>,
 }
 
 impl TimeRangeTester {
     async fn check(&self, sql: &str, expect: TimestampRange) {
         let _ = exec_selection(self.engine.clone(), sql).await;
-        let filters = self.take_filters();
+        let filters = self.take_filters().expect("expected a scan");
+        assert!(!filters.is_empty(), "expected pushed-down filters");
 
         let range = build_time_range_predicate("ts", TimeUnit::Millisecond, &filters);
         assert_eq!(expect, range);
     }
 
-    fn take_filters(&self) -> Vec<Expr> {
-        std::mem::take(&mut self.filter.write().unwrap())
+    async fn check_no_scan_no_rows(&self, sql: &str) {
+        let batches = exec_selection(self.engine.clone(), sql).await;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(0, rows, "expected zero rows for `{sql}`");
+
+        assert!(
+            self.take_filters().is_none(),
+            "expected no scan for `{sql}`"
+        );
+    }
+
+    fn take_filters(&self) -> Option<Vec<Expr>> {
+        self.filter.write().unwrap().take()
     }
 }
 
@@ -224,9 +241,19 @@ async fn test_range_filter() {
         .await;
 
     tester
-        .check(
-            "select * from m where ts > 10 and ts < 9",
-            TimestampRange::empty(),
-        )
+        .check_no_scan_no_rows("select * from m where ts > 10 and ts < 9")
         .await;
+}
+
+#[test]
+fn test_contradictory_filters_extract_empty_range() {
+    let filters = vec![
+        col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(10), None))),
+        col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(9), None))),
+    ];
+
+    assert_eq!(
+        TimestampRange::empty(),
+        build_time_range_predicate("ts", TimeUnit::Millisecond, &filters)
+    );
 }

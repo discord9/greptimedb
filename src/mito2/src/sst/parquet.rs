@@ -1377,7 +1377,12 @@ mod tests {
             let field = (0..schema.num_columns())
                 .find(|i| schema.column(*i).name() == "field_0")
                 .unwrap();
-            let pages = builder.metadata().offset_index().unwrap()[0][field]
+            let pages = builder
+                .metadata()
+                .page_index()
+                .unwrap()
+                .offset_index(0, field)
+                .unwrap()
                 .page_locations()
                 .len();
             let chunk = builder.metadata().row_group(0).column(field);
@@ -1563,7 +1568,11 @@ mod tests {
                 .unwrap()
         };
 
-        let field_index = &parquet_meta.column_index().unwrap()[0][column("field_0")];
+        let field_index = parquet_meta
+            .page_index()
+            .unwrap()
+            .column_index(0, column("field_0"))
+            .unwrap();
         let parquet::file::page_index::column_index::ColumnIndexMetaData::BYTE_ARRAY(field_index) =
             field_index
         else {

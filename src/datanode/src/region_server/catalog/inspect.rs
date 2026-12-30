@@ -84,7 +84,7 @@ impl TableProvider for InspectTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -99,7 +99,7 @@ impl TableProvider for InspectTable {
             source: self.source.clone(),
             request: InspectScan {
                 schema: schema.clone(),
-                projection: projection.cloned(),
+                projection: projection.map(<[usize]>::to_vec),
                 filters: filters.to_vec(),
                 batch_size: limit
                     .unwrap_or(configured_batch_size)

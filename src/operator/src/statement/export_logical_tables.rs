@@ -305,17 +305,20 @@ impl LogicalTableExport {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(self.physical_table.clone()),
         )));
-        let mut builder = LogicalPlanBuilder::scan_with_filters(
+        let scan = datafusion_expr::TableScanBuilder::new(
             DfTableReference::full(
                 info.catalog_name.clone(),
                 info.schema_name.clone(),
                 info.name.clone(),
             ),
             source,
-            Some(self.scan_projection.clone()),
-            filters.clone(),
         )
+        .with_projection(Some(self.scan_projection.clone()))
+        .with_filters(filters.clone())
+        .build()
         .context(error::BuildDfLogicalPlanSnafu)?;
+        let mut builder =
+            LogicalPlanBuilder::table_scan(scan).context(error::BuildDfLogicalPlanSnafu)?;
         for filter in filters {
             builder = builder
                 .filter(filter)

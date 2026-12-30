@@ -802,7 +802,7 @@ impl TryFrom<&Field> for ColumnSchema {
                 }
             }
         }
-        let mut metadata = field.metadata().clone();
+        let mut metadata: Metadata = field.metadata().into();
         let default_constraint = match metadata.remove(DEFAULT_CONSTRAINT_KEY) {
             Some(json) => {
                 Some(serde_json::from_str(&json).context(error::DeserializeSnafu { json })?)
@@ -1642,7 +1642,7 @@ mod tests {
         let column = ColumnSchema::new("v", ConcreteDataType::int64_datatype(), true)
             .with_metadata(metadata.clone());
         let field = Field::try_from(&column).unwrap();
-        assert_eq!(&metadata, field.metadata());
+        assert_eq!(field.metadata(), &metadata);
         assert_eq!(column, ColumnSchema::try_from(&field).unwrap());
         assert_eq!(
             column,

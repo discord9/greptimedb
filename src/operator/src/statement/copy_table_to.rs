@@ -167,13 +167,11 @@ impl StatementExecutor {
         let table_provider = Arc::new(DfTableProviderAdapter::new(table));
         let table_source = Arc::new(DefaultTableSource::new(table_provider));
 
-        let mut builder = LogicalPlanBuilder::scan_with_filters(
-            df_table_ref,
-            table_source,
-            None,
-            filters.clone(),
-        )
-        .context(BuildDfLogicalPlanSnafu)?;
+        let scan = datafusion_expr::TableScanBuilder::new(df_table_ref, table_source)
+            .with_filters(filters.clone())
+            .build()
+            .context(BuildDfLogicalPlanSnafu)?;
+        let mut builder = LogicalPlanBuilder::table_scan(scan).context(BuildDfLogicalPlanSnafu)?;
         for f in filters {
             builder = builder.filter(f).context(BuildDfLogicalPlanSnafu)?;
         }

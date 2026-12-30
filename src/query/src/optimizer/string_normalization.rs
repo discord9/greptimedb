@@ -34,6 +34,7 @@ impl AnalyzerRule for StringNormalizationRule {
             | LogicalPlan::Aggregate(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Join(_)
+            | LogicalPlan::AsOfJoin(_)
             | LogicalPlan::Repartition(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::TableScan(_)
@@ -65,7 +66,8 @@ impl AnalyzerRule for StringNormalizationRule {
             | LogicalPlan::Explain(_)
             | LogicalPlan::Unnest(_)
             | LogicalPlan::Ddl(_)
-            | LogicalPlan::DescribeTable(_) => Ok(Transformed::no(plan)),
+            | LogicalPlan::Show(_)
+            | LogicalPlan::MaterializedCte(_) => Ok(Transformed::no(plan)),
         })
         .map(|x| x.data)
     }

@@ -32,7 +32,7 @@ use datafusion::error::Result as DfResult;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
@@ -879,7 +879,7 @@ impl ExecutionPlan for RangeSelectExec {
             schema: self.schema.clone(),
             range_exec: self.range_exec.clone(),
             input,
-            group_values: new_group_values(self.by_schema.clone(), &GroupOrdering::None)?,
+            group_values: new_group_values(self.by_schema.clone(), &GroupClustering::None)?,
             time_index,
             align: self.align,
             align_to: self.align_to,

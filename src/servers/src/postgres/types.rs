@@ -20,8 +20,7 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow_pg::encoder::{Encoder, encode_value};
-use arrow_pg::list_encoder::encode_list;
+use arrow_pg::encoder::{Encoder, encode_list, encode_value};
 use arrow_schema::{DataType, TimeUnit};
 use bytes::BufMut;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};

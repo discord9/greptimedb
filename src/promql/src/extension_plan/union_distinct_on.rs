@@ -28,7 +28,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
@@ -500,7 +500,7 @@ impl MatchKeys {
             None
         } else {
             let schema = Arc::new(schema.project(&indices)?);
-            Some(new_group_values(schema, &GroupOrdering::None)?)
+            Some(new_group_values(schema, &GroupClustering::None)?)
         };
         Ok(Self {
             indices: indices.into_boxed_slice(),

@@ -1096,13 +1096,19 @@ mod tests {
     /// `NOT lookup` over a hand-built lookup: no key list, and no membership-free conjunct.
     fn unsupported_lookup_predicate() -> Arc<dyn PhysicalExpr> {
         let column = Arc::new(Column::new("host", 0)) as Arc<dyn PhysicalExpr>;
-        let lookup = Arc::new(HashTableLookupExpr::new(
-            vec![Arc::clone(&column)],
-            SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
-            "hash_lookup".to_string(),
-            None,
-        )) as Arc<dyn PhysicalExpr>;
+        let lookup = Arc::new(
+            HashTableLookupExpr::new(
+                vec![Arc::clone(&column)],
+                SeededRandomState::with_seed(0),
+                None,
+                vec![Some(Arc::new(Map::HashMap(Box::new(
+                    JoinHashMapU32::with_capacity(0),
+                ))))],
+                "hash_lookup".to_string(),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
 
         Arc::new(NotExpr::new(lookup)) as Arc<dyn PhysicalExpr>
     }

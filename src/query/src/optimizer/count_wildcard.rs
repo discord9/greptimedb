@@ -336,7 +336,7 @@ mod test {
             DfTableProviderAdapter::new(numbers_table),
         )));
 
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .aggregate(Vec::<Expr>::new(), vec![count_all()])
             .unwrap()
@@ -373,17 +373,12 @@ mod test {
                 DfTableProviderAdapter::new(table),
             )));
 
-            let plan = LogicalPlanBuilder::scan_with_filters(
-                table_ref.clone(),
-                table_source,
-                None,
-                vec![],
-            )
-            .unwrap()
-            .aggregate(Vec::<Expr>::new(), vec![count_all()])
-            .unwrap()
-            .build()
-            .unwrap();
+            let plan = LogicalPlanBuilder::scan(table_ref.clone(), table_source, None)
+                .unwrap()
+                .aggregate(Vec::<Expr>::new(), vec![count_all()])
+                .unwrap()
+                .build()
+                .unwrap();
 
             let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
             assert_eq!(
@@ -686,7 +681,7 @@ mod test {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(table),
         )));
-        LogicalPlanBuilder::scan_with_filters(table_name, source, None, vec![])
+        LogicalPlanBuilder::scan(table_name, source, None)
             .unwrap()
             .build()
             .unwrap()

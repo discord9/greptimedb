@@ -62,6 +62,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 projected_schema,
                 filters,
                 fetch,
+                skip,
                 statistics_requests,
             }) => {
                 let mut converter = TypeConverter::new(projected_schema.clone(), ctx.query_ctx());
@@ -76,6 +77,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                     projected_schema,
                     filters: rewrite_filters,
                     fetch,
+                    skip,
                     statistics_requests,
                 })))
             }
@@ -141,12 +143,14 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
             | LogicalPlan::SubqueryAlias { .. }
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Dml(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(_)
             | LogicalPlan::Unnest(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
-            | LogicalPlan::RecursiveQuery(_) => Ok(Transformed::no(plan)),
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::MaterializedCte(_)
+            | LogicalPlan::AsOfJoin(_) => Ok(Transformed::no(plan)),
         })
         .map(|x| x.data)
     }

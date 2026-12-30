@@ -545,7 +545,7 @@ mod tests {
         let planner = JsonExprPlanner;
         let schema = DFSchema::from_unqualified_fields(
             Fields::from(vec![Field::new("value", DataType::Int64, true)]),
-            Default::default(),
+            HashMap::new(),
         )?;
 
         let planned = planner.plan_binary_op(
@@ -816,7 +816,7 @@ mod tests {
                     Arc::new(Field::new("j", DataType::Binary, true)),
                 ),
             ],
-            Default::default(),
+            HashMap::new(),
         )?;
         let base = Expr::Column(Column::new(Some(relation.clone()), "j"));
 
@@ -1001,7 +1001,7 @@ mod tests {
                 Field::new("counter", DataType::UInt64, true),
                 Field::new("enabled", DataType::Boolean, true),
             ]),
-            Default::default(),
+            HashMap::new(),
         )?;
 
         for (func, peer, expected) in [

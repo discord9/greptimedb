@@ -772,6 +772,7 @@ mod tests {
         agg_with_limit_options(input, mode, None)
     }
 
+    #[expect(deprecated, reason = "DF56 keeps the replacement limit APIs private")]
     fn agg_with_limit_options(
         input: Arc<dyn ExecutionPlan>,
         mode: AggregateMode,

@@ -855,6 +855,7 @@ impl<'a> ParserContext<'a> {
                 index_name: None,
                 index_type: None,
                 columns: vec![],
+                include: vec![],
                 index_options: vec![],
                 characteristics: None,
             })))
@@ -865,6 +866,7 @@ impl<'a> ParserContext<'a> {
                 index_type_display: KeyOrIndexDisplay::None,
                 index_type: None,
                 columns: vec![],
+                include: vec![],
                 index_options: vec![],
                 characteristics: None,
                 nulls_distinct: NullsDistinctOption::None,

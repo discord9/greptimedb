@@ -3421,18 +3421,13 @@ mod tests {
         );
     }
 
-    /// Float membership compares with a total order, so `NaN` is a member of a list that
-    /// holds `NaN` while `-0.0` is not a member of a list that holds `0.0`. The prefilter
-    /// must reproduce those semantics exactly, which it can only do by evaluating the
-    /// producer's whole expression instead of substituting an IEEE `==` or a re-derived
-    /// comparison.
+    /// The prefilter must preserve DataFusion `IN` semantics for floats: both zero signs
+    /// match a list holding either zero sign, and `NaN` matches only a list holding `NaN`.
     #[test]
     fn test_dynamic_filter_mask_matches_upper_filter_for_float_nan_membership() {
         let metadata = metadata_with_field_type(ConcreteDataType::float64_datatype());
         let read_format = full_read_format(&metadata);
         let published = col("field_0").in_list(vec![lit(0.0_f64), lit(f64::NAN)], false);
-        // Rows: `0.0` and `NaN` are members, `-0.0` is not (total order, not IEEE `==`),
-        // and the NULL row is UNKNOWN.
         let batch = indexed_batch(
             Arc::new(Float64Array::from(vec![
                 Some(0.0),
@@ -3464,7 +3459,7 @@ mod tests {
             prefilter_rows, upper_rows,
             "the prefilter must keep exactly the rows the upper filter keeps"
         );
-        assert_eq!(vec![0, 2], prefilter_rows);
+        assert_eq!(vec![0, 1, 2], prefilter_rows);
 
         let (unlisted_prefilter_rows, unlisted_upper_rows) = prefilter_and_upper_rows(
             &metadata,

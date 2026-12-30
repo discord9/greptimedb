@@ -85,7 +85,7 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{concat, take};
-use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Metadata, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use serde::{Deserialize, Serialize};
 
@@ -533,7 +533,7 @@ pub fn series_frame_schema(
     }
     Ok(Arc::new(Schema::new_with_metadata(
         columns,
-        metadata.into_iter().collect(),
+        metadata.into_iter().collect::<Metadata>(),
     )))
 }
 
@@ -3148,7 +3148,7 @@ impl SeriesIdentityEncoding {
         if self == Self::MetricId {
             Arc::make_mut(&mut schema)
                 .metadata
-                .insert(IDENTITY.into(), "metric_id".into());
+                .insert(IDENTITY, "metric_id");
         }
         schema
     }

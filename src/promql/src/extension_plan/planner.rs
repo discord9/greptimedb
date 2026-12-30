@@ -381,7 +381,7 @@ fn normalize_raw_union(input: &Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn Execu
         return Ok(Arc::clone(input));
     }
     let mut metadata = input.schema().metadata().clone();
-    metadata.insert(RAW_SERIES_ORDERING_KEY.into(), "interleaved".into());
+    metadata.insert(RAW_SERIES_ORDERING_KEY, "interleaved");
     let schema = Arc::new(Schema::new_with_metadata(
         input.schema().fields().clone(),
         metadata,

@@ -465,8 +465,10 @@ impl Accumulator for CountHashAccumulator {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
+
     use datatypes::arrow::array::{
-        Array, BooleanArray, DictionaryArray, Int32Array, Int64Array, StringArray,
+        Array, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int64Array, StringArray,
     };
     use datatypes::arrow::datatypes::Int64Type;
 
@@ -559,6 +561,30 @@ mod tests {
             let result = group_acc.evaluate(EmitTo::All)?;
             assert_eq!(result.as_primitive::<Int64Type>().value(0), 2);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_hash_accumulator_mixed_version_negative_zero_merge() -> Result<()> {
+        let random_state =
+            RandomState::with_seeds(RANDOM_SEED_0, RANDOM_SEED_1, RANDOM_SEED_2, RANDOM_SEED_3);
+        // DF55's custom hasher hashed floats by their raw bits.
+        let df55_negative_zero = BuildHasher::hash_one(&random_state, (-0.0f64).to_bits());
+        let old_state = Arc::new(
+            SingleRowListArrayBuilder::new(
+                Arc::new(UInt64Array::from(vec![df55_negative_zero])) as ArrayRef
+            )
+            .build_list_array(),
+        ) as ArrayRef;
+
+        let mut acc = create_test_accumulator();
+        acc.update_batch(&[Arc::new(Float64Array::from(vec![-0.0f64])) as ArrayRef])?;
+        acc.merge_batch(&[old_state])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(1)));
+
+        acc.update_batch(&[Arc::new(Float64Array::from(vec![0.0f64])) as ArrayRef])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(2)));
 
         Ok(())
     }

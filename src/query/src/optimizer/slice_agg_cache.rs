@@ -38,14 +38,16 @@ use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
+};
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, InputOrderMode, Partitioning, PlanProperties,
+    ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties,
     replace_children_if_necessary,
 };
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -430,7 +432,7 @@ fn ineligible(
     }
     if agg.group_expr().has_grouping_set()
         || agg.limit_options().is_some()
-        || *agg.input_order_mode() != InputOrderMode::Linear
+        || *agg.group_clustering_mode() != GroupClusteringMode::None
     {
         return Some("aggregate_shape");
     }

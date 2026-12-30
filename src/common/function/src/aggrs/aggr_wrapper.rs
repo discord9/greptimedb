@@ -31,6 +31,7 @@ use arrow_schema::{FieldRef, Fields};
 use common_telemetry::debug;
 use datafusion::functions_aggregate::all_default_aggregate_functions;
 use datafusion::functions_aggregate::count::Count;
+use datafusion::functions_aggregate::first_last::{FirstValue, LastValue};
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
@@ -422,6 +423,22 @@ impl StateWrapper {
         acc_args.return_field = self.deduce_aggr_return_type(&acc_args)?;
         Ok(acc_args)
     }
+
+    fn restore_first_last_ordering_names(&self, mut state_fields: Vec<FieldRef>) -> Vec<FieldRef> {
+        let inner = self.inner().inner();
+        let is_first_last = inner.is::<FirstValue>() || inner.is::<LastValue>();
+        if !is_first_last
+            || self.ordering.is_empty()
+            || state_fields.len() != self.ordering.len() + 2
+        {
+            return state_fields;
+        }
+        let ordering_end = 1 + self.ordering.len();
+        for (field, ordering) in state_fields[1..ordering_end].iter_mut().zip(&self.ordering) {
+            *field = Arc::new(field.as_ref().clone().with_name(ordering.name().clone()));
+        }
+        state_fields
+    }
 }
 
 impl AggregateUDFImpl for StateWrapper {
@@ -462,6 +479,7 @@ impl AggregateUDFImpl for StateWrapper {
     }
 
     fn is_nullable(&self) -> bool {
+        #[expect(deprecated)]
         self.inner.is_nullable()
     }
 
@@ -472,16 +490,15 @@ impl AggregateUDFImpl for StateWrapper {
             .iter()
             .map(|x| Arc::new(Field::new("x", x.clone(), false)))
             .collect::<Vec<_>>();
-
         let state_fields_args = StateFieldsArgs {
             name: self.inner().name(),
             input_fields,
             return_field: self.inner.return_field(input_fields)?,
-            // those args are also needed as they are vital to construct the state fields correctly.
             ordering_fields: &self.ordering,
             is_distinct: self.distinct,
         };
         let state_fields = self.inner.state_fields(state_fields_args)?;
+        let state_fields = self.restore_first_last_ordering_names(state_fields);
 
         let state_fields = state_fields
             .into_iter()
@@ -889,6 +906,7 @@ impl AggregateUDFImpl for DeltaMergeWrapper {
     }
 
     fn is_nullable(&self) -> bool {
+        #[expect(deprecated)]
         self.inner.is_nullable()
     }
 
@@ -1058,6 +1076,7 @@ impl AggregateUDFImpl for MergeWrapper {
     }
 
     fn is_nullable(&self) -> bool {
+        #[expect(deprecated)]
         self.inner.is_nullable()
     }
 

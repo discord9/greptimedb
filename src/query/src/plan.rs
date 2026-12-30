@@ -482,12 +482,13 @@ pub(crate) mod tests {
     async fn refresh_scan(captured: TableRef, current: TableRef) -> (TableScan, TableScan) {
         let source = provider_as_source(Arc::new(DfTableProviderAdapter::new(captured)));
         let filters = vec![col("a").gt(lit("x"))];
-        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
-            "t",
-            source,
-            Some(vec![1]),
-            filters,
-            Some(5),
+        let plan = LogicalPlanBuilder::table_scan(
+            datafusion_expr::TableScanBuilder::new("t", source)
+                .with_projection(Some(vec![1]))
+                .with_filters(filters)
+                .with_fetch(Some(5))
+                .build()
+                .unwrap(),
         )
         .unwrap()
         .build()

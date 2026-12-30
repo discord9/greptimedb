@@ -170,6 +170,7 @@ impl Categorizer {
                 Commutativity::ConditionalCommutative(Some(Arc::new(merge_sort_transformer)))
             }
             LogicalPlan::Join(_) => Commutativity::NonCommutative,
+            LogicalPlan::AsOfJoin(_) => Commutativity::NonCommutative,
             LogicalPlan::Repartition(_) => {
                 // unsupported? or non-commutative
                 Commutativity::Unimplemented
@@ -205,11 +206,12 @@ impl Categorizer {
             LogicalPlan::Values(_) => Commutativity::Unsupported,
             LogicalPlan::Explain(_) => Commutativity::Unsupported,
             LogicalPlan::Analyze(_) => Commutativity::Unsupported,
-            LogicalPlan::DescribeTable(_) => Commutativity::Unsupported,
+            LogicalPlan::Show(_) => Commutativity::Unsupported,
             LogicalPlan::Dml(_) => Commutativity::Unsupported,
             LogicalPlan::Ddl(_) => Commutativity::Unsupported,
             LogicalPlan::Copy(_) => Commutativity::Unsupported,
             LogicalPlan::RecursiveQuery(_) => Commutativity::Unsupported,
+            LogicalPlan::MaterializedCte(_) => Commutativity::Unsupported,
         };
 
         Ok(comm)
@@ -465,7 +467,7 @@ pub(crate) fn requires_single_region_route(fused: &FusedSeries) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::time::{Duration, UNIX_EPOCH};
 
     use datafusion::arrow::datatypes::{
@@ -586,7 +588,7 @@ pub(crate) mod tests {
                     None,
                     Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
                 )],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );
@@ -639,7 +641,7 @@ pub(crate) mod tests {
                         )),
                     ),
                 ],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );
@@ -920,7 +922,7 @@ pub(crate) mod tests {
                         )),
                     ),
                 ],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );
@@ -1405,7 +1407,7 @@ pub(crate) mod tests {
                         Arc::new(Field::new("sum(v0)", ArrowDataType::Float64, true)),
                     ),
                 ],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );

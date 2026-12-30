@@ -2902,10 +2902,10 @@ fn a_non_default_column_order_survives_the_round_trip() {
                 false,
             ),
             Field::new(HOST, DataType::Utf8, true)
-                .with_metadata([("origin".to_string(), "carried".to_string())].into()),
+                .with_metadata([("origin".to_string(), "carried".to_string())]),
             Field::new(NAME, DataType::Utf8, true),
         ],
-        [("schema-origin".to_string(), "carried".to_string())].into(),
+        [("schema-origin".to_string(), "carried".to_string())],
     );
     let node = FusedSeries::try_new(
         Arc::from(PROMQL),

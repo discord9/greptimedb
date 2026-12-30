@@ -105,9 +105,7 @@ impl SimpleFilterEvaluator {
         Some(Self {
             column_name,
             predicate: SimplePredicate::Comparison {
-                literal: datafusion_common::utils::normalize_float_zero_scalar(value)
-                    .to_scalar()
-                    .ok()?,
+                literal: value.normalize().to_scalar().ok()?,
                 op,
                 regex: None,
                 regex_negative: false,
@@ -233,14 +231,14 @@ impl SimpleFilterEvaluator {
         let input = input
             .to_scalar()
             .with_context(|_| ToArrowScalarSnafu { v: input.clone() })?;
-        let input = Scalar::new(datafusion_common::utils::normalize_float_zero(
+        let input = Scalar::new(datafusion_common::float_semantics::normalize_floats(
             &input.into_inner(),
         ));
         Ok(self.evaluate_datum(&input, 1)?.value(0))
     }
 
     pub fn evaluate_array(&self, input: &ArrayRef) -> Result<BooleanBuffer> {
-        let input = datafusion_common::utils::normalize_float_zero(input);
+        let input = datafusion_common::float_semantics::normalize_floats(input);
         self.evaluate_datum(&input, input.len())
     }
 

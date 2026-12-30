@@ -170,7 +170,7 @@ impl TableProvider for DfTableProviderAdapter {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -178,7 +178,7 @@ impl TableProvider for DfTableProviderAdapter {
         let request = {
             let mut request = self.scan_req.lock().unwrap();
             request.filters = filters;
-            request.projection = projection.cloned();
+            request.projection = projection.map(|projection| projection.to_vec());
             request.limit = limit;
             request.clone()
         };

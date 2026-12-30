@@ -669,7 +669,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::logical_expr::Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -682,7 +682,7 @@ mod tests {
                 DatanodeInspectRequest {
                     kind: DatanodeInspectKind::SstManifest,
                     scan: ScanRequest {
-                        projection: projection.cloned(),
+                        projection: projection.map(<[usize]>::to_vec),
                         filters: filters.to_vec(),
                         limit,
                         ..Default::default()

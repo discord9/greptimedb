@@ -594,7 +594,9 @@ mod test {
         // timestamp argument. That re-interprets the underlying values in the same way as a
         // timezone-adding cast, so the wrapper is rejected as well.
         let mut config = ConfigOptions::default();
-        config.execution.time_zone = Some("+08:00".to_string());
+        config
+            .set("datafusion.execution.time_zone", "+08:00")
+            .unwrap();
         let config = Arc::new(config);
         let aware_source = ScalarFunctionExpr::try_new(
             to_timestamp(config.as_ref()),

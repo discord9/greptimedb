@@ -98,7 +98,7 @@ impl TableProvider for CountTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -4077,8 +4077,8 @@ async fn test_metadata_aggr_counts_term_postings() {
         context
             .reader_builder()
             .parquet_metadata()
-            .offset_index()
-            .is_some()
+            .page_index()
+            .is_some_and(|index| index.has_offset_indexes())
     );
     // The rows a part reads depend on postings reads, not on the file
     // metadata a fingerprint covers.

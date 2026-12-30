@@ -538,7 +538,7 @@ mod tests {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table(table_id, table_name)),
         )));
-        LogicalPlanBuilder::scan_with_filters(alias, source, None, vec![])
+        LogicalPlanBuilder::scan(alias, source, None)
             .unwrap()
             .build()
             .unwrap()
@@ -581,6 +581,7 @@ mod tests {
             schema: DFSchemaRef::new(schema),
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
+            null_aware_value_keys: 0,
         })
     }
 
@@ -1244,10 +1245,15 @@ mod tests {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
         )));
-        LogicalPlanBuilder::scan_with_filters(alias, source, None, filters)
-            .unwrap()
-            .build()
-            .unwrap()
+        LogicalPlanBuilder::table_scan(
+            datafusion_expr::TableScanBuilder::new(alias, source)
+                .with_filters(filters)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     #[test]
@@ -1298,10 +1304,15 @@ mod tests {
                 DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
             )));
             merge_scan(
-                LogicalPlanBuilder::scan_with_filters("probe", source, None, filters)
-                    .unwrap()
-                    .build()
-                    .unwrap(),
+                LogicalPlanBuilder::table_scan(
+                    datafusion_expr::TableScanBuilder::new("probe", source)
+                        .with_filters(filters)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap()
+                .build()
+                .unwrap(),
             )
         };
         for pred in [

@@ -1886,8 +1886,10 @@ impl QueryEngine for DatafusionQueryEngine {
         state.config_mut().set_extension(query_ctx.clone());
         state.config_mut().set_extension(self.state.clone());
         // configure execution options
-        state.config_mut().options_mut().execution.time_zone =
-            Some(query_ctx.timezone().to_string());
+        state.config_mut().options_mut().set(
+            "datafusion.execution.time_zone",
+            &query_ctx.timezone().to_string(),
+        )?;
 
         state
             .config_mut()
@@ -3227,7 +3229,13 @@ mod tests {
         );
         assert_eq!(
             Some(ctx.query_ctx().timezone().to_string()),
-            ctx.state().config().options().execution.time_zone
+            ctx.state()
+                .config()
+                .options()
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|time_zone| time_zone.as_str().to_string())
         );
         // ...and the engine-wide state is untouched.
         assert!(matches!(
@@ -3392,7 +3400,7 @@ mod tests {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(dist_join_test_table(table_id, name)),
         )));
-        LogicalPlanBuilder::scan_with_filters(alias, source, None, vec![])
+        LogicalPlanBuilder::scan(alias, source, None)
             .unwrap()
             .build()
             .unwrap()
@@ -3553,16 +3561,21 @@ mod tests {
         let source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
         )));
-        LogicalPlanBuilder::scan_with_filters("probe", source, None, vec![predicate])
-            .unwrap()
-            .join_on(
-                dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
-                JoinType::Inner,
-                vec![col("probe.number").eq(col("build.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap()
+        LogicalPlanBuilder::table_scan(
+            datafusion_expr::TableScanBuilder::new("probe", source)
+                .with_filters(vec![predicate])
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .join_on(
+            dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
+            JoinType::Inner,
+            vec![col("probe.number").eq(col("build.number"))],
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     #[tokio::test]
@@ -3943,10 +3956,15 @@ mod tests {
                 let source = Arc::new(DefaultTableSource::new(Arc::new(
                     DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
                 )));
-                LogicalPlanBuilder::scan_with_filters(name, source, None, filters)
-                    .unwrap()
-                    .build()
-                    .unwrap()
+                LogicalPlanBuilder::table_scan(
+                    datafusion_expr::TableScanBuilder::new(name, source)
+                        .with_filters(filters)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
             };
         let collect_scans = |plan: &Arc<dyn ExecutionPlan>| {
             fn visit(plan: &Arc<dyn ExecutionPlan>, scans: &mut Vec<RegionId>) {
@@ -4475,10 +4493,15 @@ mod tests {
             let source = Arc::new(DefaultTableSource::new(Arc::new(
                 DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
             )));
-            LogicalPlanBuilder::scan_with_filters(alias, source, None, vec![filter])
-                .unwrap()
-                .build()
-                .unwrap()
+            LogicalPlanBuilder::table_scan(
+                datafusion_expr::TableScanBuilder::new(alias, source)
+                    .with_filters(vec![filter])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
         };
 
         let mib = 1024 * 1024;

@@ -1617,7 +1617,7 @@ mod tests {
 
     /// The probe plan of the fixture: a filter on the logical partition column.
     fn filtered_probe_plan(table_source: Arc<DefaultTableSource>) -> LogicalPlan {
-        LogicalPlanBuilder::scan_with_filters("logical", table_source, None, vec![])
+        LogicalPlanBuilder::scan("logical", table_source, None)
             .unwrap()
             .filter(df_col("host").eq(lit("a")))
             .unwrap()
@@ -1873,10 +1873,15 @@ mod tests {
         source: Arc<DefaultTableSource>,
         filters: Vec<datafusion_expr::Expr>,
     ) -> LogicalPlan {
-        LogicalPlanBuilder::scan_with_filters("pair", source, None, filters)
-            .unwrap()
-            .build()
-            .unwrap()
+        LogicalPlanBuilder::table_scan(
+            datafusion_expr::TableScanBuilder::new("pair", source)
+                .with_filters(filters)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     fn fused_pair_plan(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
@@ -1913,7 +1918,7 @@ mod tests {
                     None,
                     Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
                 )],
-                Default::default(),
+                HashMap::new(),
             )
             .unwrap(),
         );
@@ -2041,12 +2046,12 @@ mod tests {
     async fn range_pruning_keeps_scan_filters_below_fetch() {
         let (planner, source, table_name) =
             planner_and_source(&["host"], vec![0, 1], physical_partition_expressions()).await;
-        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
-            "logical",
-            source,
-            None,
-            vec![df_col("host").eq(lit("a"))],
-            Some(1),
+        let plan = LogicalPlanBuilder::table_scan(
+            datafusion_expr::TableScanBuilder::new("logical", source)
+                .with_filters(vec![df_col("host").eq(lit("a"))])
+                .with_fetch(Some(1))
+                .build()
+                .unwrap(),
         )
         .unwrap()
         .filter(df_col("host").eq(lit("zzz")))
@@ -2345,13 +2350,12 @@ mod tests {
             (id_in(vec![in_12; MAX_IN_LIST_VALUES]), vec![12]),
             (id_in(vec![in_12; MAX_IN_LIST_VALUES + 1]), vec![0, 12, 13]),
         ] {
-            let plan =
-                LogicalPlanBuilder::scan_with_filters("physical", physical.clone(), None, vec![])
-                    .unwrap()
-                    .filter(predicate)
-                    .unwrap()
-                    .build()
-                    .unwrap();
+            let plan = LogicalPlanBuilder::scan("physical", physical.clone(), None)
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .build()
+                .unwrap();
             let (mut regions, _) = planner
                 .get_regions_for_benchmark(
                     &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
@@ -2844,11 +2848,10 @@ mod tests {
         )
         .await;
         // The plan an ordinary `MergeScan` of the probe side routes on: its own scan.
-        let routing_plan =
-            LogicalPlanBuilder::scan_with_filters("logical", table_source, None, vec![])
-                .unwrap()
-                .build()
-                .unwrap();
+        let routing_plan = LogicalPlanBuilder::scan("logical", table_source, None)
+            .unwrap()
+            .build()
+            .unwrap();
         // Filter on the original column so the fragment alone still prunes a region.
         let probe = LogicalPlanBuilder::from(routing_plan.clone())
             .filter(df_col("host").eq(lit("zzz")))

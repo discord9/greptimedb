@@ -31,7 +31,7 @@ use common_recordbatch::cursor::RecordBatchStreamCursor;
 use common_telemetry::warn;
 use common_time::Timezone;
 use common_time::timezone::parse_timezone;
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{ConfigOptions, ConfigTimeZone};
 use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
@@ -552,7 +552,10 @@ impl QueryContext {
     /// Create a new  datafusion's ConfigOptions instance based on the current QueryContext.
     pub fn create_config_options(&self) -> ConfigOptions {
         let mut config = ConfigOptions::default();
-        config.execution.time_zone = Some(self.timezone().to_string());
+        config.execution.time_zone = Some(
+            ConfigTimeZone::from_str(&self.timezone().to_string())
+                .expect("QueryContext timezone is a valid DataFusion time zone"),
+        );
         config
     }
 

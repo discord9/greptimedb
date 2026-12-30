@@ -3540,7 +3540,10 @@ mod tests {
         assert!(reader.has_predicate_prefilter());
         assert_eq!(
             has_index,
-            reader.parquet_metadata().offset_index().is_some()
+            reader
+                .parquet_metadata()
+                .page_index()
+                .is_some_and(|page_index| page_index.has_offset_indexes())
         );
         // The padded fixtures have a small data section. The second request
         // reaches byte zero and must not fetch the initial tail again.
@@ -5052,7 +5055,10 @@ mod tests {
             reader_builder.parquet_meta.row_group(0).num_rows() as usize
         );
         assert!(
-            reader_builder.parquet_meta.offset_index().is_some(),
+            reader_builder
+                .parquet_meta
+                .page_index()
+                .is_some_and(|page_index| page_index.has_offset_indexes()),
             "the row selection can only skip pages with the offset index"
         );
         assert!(
@@ -6299,13 +6305,17 @@ mod tests {
         let mut map = JoinHashMapU32::with_capacity(hashes.len().max(1));
         map.update_from_iter(Box::new(hashes.iter().enumerate()), 0);
 
-        Arc::new(HashTableLookupExpr::new(
-            vec![Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>],
-            seed.clone(),
-            Arc::new(Map::HashMap(Box::new(map))),
-            "hash_lookup".to_string(),
-            None,
-        ))
+        Arc::new(
+            HashTableLookupExpr::new(
+                vec![Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>],
+                seed.clone(),
+                None,
+                vec![Some(Arc::new(Map::HashMap(Box::new(map))))],
+                "hash_lookup".to_string(),
+                None,
+            )
+            .unwrap(),
+        )
     }
 
     /// The dynamic filter a partitioned `HashJoin` publishes once every build partition

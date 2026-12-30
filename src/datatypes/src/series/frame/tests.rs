@@ -4377,7 +4377,10 @@ fn schema_with_metadata(metadata: Vec<(String, String)>) -> Schema {
         Some(&dense_description()),
     )
     .unwrap();
-    Schema::new_with_metadata(layout.fields().clone(), metadata.into_iter().collect())
+    Schema::new_with_metadata(
+        layout.fields().clone(),
+        metadata.into_iter().collect::<arrow::datatypes::Metadata>(),
+    )
 }
 
 /// The five metadata entries every raw v2 frame declares, with the given label mode.

@@ -124,6 +124,10 @@ pub async fn run_real_hash_join(
     let right: Arc<dyn ExecutionPlan> =
         Arc::new(FilterExec::try_new(Arc::clone(&dyn_filter), right_scan).unwrap());
 
+    #[expect(
+        deprecated,
+        reason = "test injects a probe filter without optimizer pushdown"
+    )]
     let join = HashJoinExec::try_new(
         left,
         right,

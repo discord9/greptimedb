@@ -171,7 +171,7 @@ impl StructField {
     }
 
     pub fn to_df_field(&self) -> Field {
-        let metadata = self
+        let metadata: arrow::datatypes::Metadata = self
             .metadata
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))

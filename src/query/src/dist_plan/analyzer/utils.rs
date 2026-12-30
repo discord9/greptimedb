@@ -405,7 +405,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .project(vec![
                 col("number"),
@@ -462,7 +462,7 @@ mod tests {
             DfTableProviderAdapter::new(test_table),
         )));
 
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .sort(vec![col("t.number").sort(true, false)])
             .unwrap()
@@ -501,7 +501,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .project(vec![
                 col("number"),
@@ -554,7 +554,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .project(vec![
                 col("number"),
@@ -582,7 +582,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .project(vec![
                 col("number"),
@@ -627,7 +627,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
             .unwrap()
@@ -676,7 +676,7 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(test_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        let plan = LogicalPlanBuilder::scan("t", table_source, None)
             .unwrap()
             .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
             .unwrap()

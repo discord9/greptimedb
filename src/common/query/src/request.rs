@@ -1114,13 +1114,19 @@ mod tests {
     /// A hand-built lookup has no build lease, hence no key list: the wire cannot
     /// represent it, so the encoder aborts unless a membership-free conjunct can be kept.
     fn unrepresentable_lookup(key: &Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
-        Arc::new(HashTableLookupExpr::new(
-            vec![Arc::clone(key)],
-            SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
-            "hash_lookup".to_string(),
-            None,
-        )) as Arc<dyn PhysicalExpr>
+        Arc::new(
+            HashTableLookupExpr::new(
+                vec![Arc::clone(key)],
+                SeededRandomState::with_seed(0),
+                None,
+                vec![Some(Arc::new(Map::HashMap(Box::new(
+                    JoinHashMapU32::with_capacity(0),
+                ))))],
+                "hash_lookup".to_string(),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>
     }
 
     #[test]

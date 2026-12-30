@@ -194,15 +194,18 @@ mod tests {
         ]));
         let provider = Arc::new(MemTable::try_new(input_schema, vec![vec![]]).unwrap());
         let filter = col("raw_source_input.z").eq(lit("web-1"));
-        let input = LogicalPlanBuilder::scan_with_filters(
+        let scan = datafusion_expr::TableScanBuilder::new(
             table_name,
             provider_as_source(provider.clone()),
-            Some(vec![0, 3, 2, 1, 5]),
-            vec![filter],
         )
-        .unwrap()
+        .with_projection(Some(vec![0, 3, 2, 1, 5]))
+        .with_filters(vec![filter])
         .build()
         .unwrap();
+        let input = LogicalPlanBuilder::table_scan(scan)
+            .unwrap()
+            .build()
+            .unwrap();
         let LogicalPlan::TableScan(expected_scan) = &input else {
             panic!("expected table scan");
         };

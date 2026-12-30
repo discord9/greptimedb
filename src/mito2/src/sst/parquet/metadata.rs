@@ -581,8 +581,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(metadata.column_index().is_none());
-        assert!(metadata.offset_index().is_some());
+        let page_index = metadata.page_index().unwrap();
+        assert!(!page_index.has_column_indexes());
+        assert!(page_index.has_offset_indexes());
     }
 
     #[test]

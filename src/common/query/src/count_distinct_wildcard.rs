@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::expr::{AggregateFunctionParams, WindowFunctionParams};
 use datafusion_expr::function::AccumulatorArgs;
@@ -64,8 +64,12 @@ impl AggregateUDFImpl for CountDistinctWildcard {
         self.count.return_type(arg_types)
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        self.count.return_field(arg_fields)
+    }
+
     fn is_nullable(&self) -> bool {
-        self.count.is_nullable()
+        false
     }
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {

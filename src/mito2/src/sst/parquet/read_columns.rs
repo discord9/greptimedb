@@ -753,13 +753,10 @@ mod tests {
     #[test]
     fn test_opaque_binary_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
         let plain = Field::new("plain", DataType::Binary, true);
-        let tagged = Field::new("tagged", DataType::Binary, true).with_metadata(
-            [
-                (EXTENSION_TYPE_NAME_KEY.into(), "test.opaque".into()),
-                (EXTENSION_TYPE_METADATA_KEY.into(), "opaque".into()),
-            ]
-            .into(),
-        );
+        let tagged = Field::new("tagged", DataType::Binary, true).with_metadata([
+            (EXTENSION_TYPE_NAME_KEY, "test.opaque"),
+            (EXTENSION_TYPE_METADATA_KEY, "opaque"),
+        ]);
         let bytes: ArrayRef = Arc::new(BinaryArray::from_vec(vec![b"raw"]));
         let array = Arc::new(StructArray::from(vec![
             (Arc::new(plain), bytes.clone()),

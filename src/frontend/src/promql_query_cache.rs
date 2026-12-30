@@ -18,7 +18,6 @@
 //! an entry is the contiguous span of output points the cache has filled, as at most two
 //! adjacent [`Fill`]s, served until `ttl` and weighted against `max_bytes`.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::mem;
 #[cfg(any(test, feature = "testing"))]
@@ -36,8 +35,8 @@ use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{Array, BooleanArray, BooleanBuilder, TimestampMillisecondArray};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::datatypes::{
-    DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
-    TimeUnit as ArrowTimeUnit,
+    DataType as ArrowDataType, Metadata as ArrowMetadata, Schema as ArrowSchema,
+    SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
 };
 use moka::ops::compute::Op;
 use moka::sync::Cache;
@@ -125,7 +124,7 @@ impl PlanSchema {
 }
 
 /// The bytes a metadata map's keys and values hold.
-fn metadata_bytes(metadata: &HashMap<String, String>) -> u64 {
+fn metadata_bytes(metadata: &ArrowMetadata) -> u64 {
     metadata
         .iter()
         .map(|(key, value)| text_bytes(key).saturating_add(text_bytes(value)))
@@ -1196,6 +1195,7 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::Barrier;

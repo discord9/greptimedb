@@ -45,6 +45,7 @@ mod tests {
     use std::sync::Arc;
 
     use parquet::basic::{Repetition, Type as PhysicalType};
+    use parquet::file::metadata::page_index::PageIndexBuilder;
     use parquet::file::metadata::{ColumnIndexBuilder, FileMetaData, ParquetMetaDataBuilder};
     use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 
@@ -96,10 +97,12 @@ mod tests {
 
         let mut column_index = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
         for page in 0..3u8 {
-            column_index.append(false, vec![page; 4096], vec![page + 1; 4096], 0);
+            column_index.append(false, vec![page; 4096], vec![page + 1; 4096], 0, None);
         }
+        let mut page_index = PageIndexBuilder::new(1, 1);
+        page_index.put_column_index(column_index.build().unwrap(), 0, 0);
         let metadata = ParquetMetaDataBuilder::new(file_metadata)
-            .set_column_index(Some(vec![vec![column_index.build().unwrap()]]))
+            .set_page_index(Some(Arc::new(page_index.build())))
             .build();
 
         let min_max_bytes = 3 * 4096 * 2;

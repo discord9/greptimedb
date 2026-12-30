@@ -90,6 +90,7 @@ fn specialize_dictionary_aggregate(
         let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
         return Ok(Transformed::yes(Arc::new(exec)));
     }
+    #[expect(deprecated, reason = "DF56 keeps the replacement limit APIs private")]
     let grouped = AggregateExec::try_new(
         *agg.mode(),
         PhysicalGroupBy::new_single(vec![(key.expr, name.to_owned())]),

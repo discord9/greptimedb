@@ -22,7 +22,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::{fmt, mem};
 
-use arrow::datatypes::{DataType as ArrowType, Field, Schema as ArrowSchema};
+use arrow::datatypes::{
+    DataType as ArrowType, Field, Metadata as ArrowMetadata, Schema as ArrowSchema,
+};
 use datafusion_common::DFSchemaRef;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{ResultExt, ensure};
@@ -184,7 +186,7 @@ impl Schema {
         self.version
     }
 
-    pub fn metadata(&self) -> &HashMap<String, String> {
+    pub fn metadata(&self) -> &ArrowMetadata {
         &self.arrow_schema.metadata
     }
 
@@ -288,14 +290,18 @@ pub fn replace_single_json_leaf(
 }
 
 fn arrow_schema_size(schema: &ArrowSchema) -> usize {
-    mem::size_of_val(schema)
-        + schema.fields.size()
-        + mem::size_of::<(String, String)>() * schema.metadata.capacity()
-        + schema
-            .metadata
-            .iter()
-            .map(|(key, value)| key.capacity() + value.capacity())
-            .sum::<usize>()
+    mem::size_of_val(schema) + schema.fields.size() + arrow_metadata_size(&schema.metadata)
+}
+
+fn arrow_metadata_size(metadata: &ArrowMetadata) -> usize {
+    metadata.as_arc().map_or(0, |map| {
+        mem::size_of_val(map.as_ref())
+            + mem::size_of::<(String, String)>() * metadata.len()
+            + metadata
+                .iter()
+                .map(|(key, value)| key.capacity() + value.capacity())
+                .sum::<usize>()
+    })
 }
 
 #[derive(Default)]
@@ -489,7 +495,7 @@ impl TryFrom<DFSchemaRef> for Schema {
     }
 }
 
-fn try_parse_version(metadata: &HashMap<String, String>, key: &str) -> Result<u32> {
+fn try_parse_version(metadata: &ArrowMetadata, key: &str) -> Result<u32> {
     if let Some(value) = metadata.get(key) {
         let version = value
             .parse()

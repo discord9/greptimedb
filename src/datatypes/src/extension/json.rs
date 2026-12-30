@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
@@ -375,21 +374,32 @@ pub fn is_any_json_extension_type<T: AsRef<Field>>(field: T) -> bool {
 }
 
 /// Parses JSON2 settings stored by the historical `greptime.json` extension.
-pub fn parse_legacy_json2_settings(
-    metadata: &HashMap<String, String>,
-) -> crate::error::Result<Option<JsonSettings>> {
+pub fn parse_legacy_json2_settings<'a, M>(
+    metadata: &'a M,
+) -> crate::error::Result<Option<JsonSettings>>
+where
+    &'a M: IntoIterator<Item = (&'a String, &'a String)>,
+{
     #[derive(Deserialize)]
     struct LegacyJsonMetadata {
         #[serde(default)]
         json_settings: Option<JsonSettings>,
     }
 
-    if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) != Some(JsonExtensionType::NAME) {
+    let mut extension_name = None;
+    let mut extension_metadata = None;
+    for (key, value) in metadata {
+        if key == EXTENSION_TYPE_NAME_KEY {
+            extension_name = Some(value.as_str());
+        } else if key == EXTENSION_TYPE_METADATA_KEY {
+            extension_metadata = Some(value.as_str());
+        }
+    }
+    if extension_name != Some(JsonExtensionType::NAME) {
         return Ok(None);
     }
 
-    metadata
-        .get(EXTENSION_TYPE_METADATA_KEY)
+    extension_metadata
         .map(|json| {
             serde_json::from_str::<LegacyJsonMetadata>(json)
                 .map(|x| x.json_settings)

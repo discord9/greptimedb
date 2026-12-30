@@ -59,8 +59,10 @@ use moka::notification::RemovalCause;
 use moka::sync::Cache;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, PageIndexProvider};
 use parquet::file::metadata::{
-    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataReader,
+    ParquetMetaDataWriter,
 };
 use puffin::puffin_manager::cache::{PuffinMetadataCache, PuffinMetadataCacheRef};
 use smallvec::SmallVec;
@@ -411,9 +413,42 @@ pub(crate) fn prepare_sst_meta_sync(
 fn strip_column_indexes(parquet_metadata: ParquetMetaData) -> ParquetMetaData {
     // Defensively discard column indexes supplied by external metadata producers. Mito only
     // consumes offset indexes.
-    let mut builder = parquet_metadata.into_builder();
-    builder.take_column_index();
-    builder.build()
+    let page_index = offset_index_only(&parquet_metadata);
+    parquet_metadata
+        .into_builder()
+        .set_page_index(page_index)
+        .build()
+}
+
+fn offset_index_only(parquet_metadata: &ParquetMetaData) -> Option<Arc<dyn PageIndexProvider>> {
+    let page_index = Arc::clone(parquet_metadata.page_index()?);
+    if !page_index.has_offset_indexes() {
+        return None;
+    }
+    if !page_index.has_column_indexes() && page_index.as_any().downcast_ref::<PageIndex>().is_some()
+    {
+        return Some(page_index);
+    }
+    let num_row_groups = parquet_metadata.num_row_groups();
+    let num_columns = parquet_metadata
+        .file_metadata()
+        .schema_descr()
+        .num_columns();
+    let mut builder = PageIndexBuilder::default();
+    builder.allocate_offset_indexes(num_row_groups, num_columns);
+    for row_group_idx in 0..num_row_groups {
+        for column_idx in 0..num_columns {
+            if let Some(offset_index) = page_index.offset_index(row_group_idx, column_idx) {
+                builder.put_offset_index(offset_index.clone(), row_group_idx, column_idx);
+            }
+        }
+    }
+    let page_index = builder.build();
+    if page_index.has_offset_indexes() {
+        Some(Arc::new(page_index) as Arc<dyn PageIndexProvider>)
+    } else {
+        None
+    }
 }
 
 fn encode_compact_sst_meta(
@@ -422,6 +457,7 @@ fn encode_compact_sst_meta(
 ) -> Result<(Bytes, usize)> {
     let mut encoded = Vec::new();
     ParquetMetaDataWriter::new(&mut encoded, parquet_metadata)
+        .with_preserve_page_index_locations(false)
         .finish()
         .context(WriteParquetSnafu)?;
     let decoded_size = encoded.len();
@@ -571,7 +607,10 @@ fn satisfies_page_index_policy(cached: PageIndexPolicy, requested: PageIndexPoli
 }
 
 fn infer_loaded_page_index_policy(parquet_metadata: &ParquetMetaData) -> PageIndexPolicy {
-    if parquet_metadata.offset_index().is_some() {
+    if parquet_metadata
+        .page_index()
+        .is_some_and(|page_index| page_index.has_offset_indexes())
+    {
         PageIndexPolicy::Optional
     } else {
         PageIndexPolicy::Skip
@@ -597,13 +636,13 @@ fn strip_region_metadata_from_parquet(parquet_metadata: ParquetMetaData) -> Parq
         file_metadata.column_orders().cloned(),
     );
 
+    let page_index = offset_index_only(&parquet_metadata);
     let mut builder = parquet_metadata.into_builder();
     let row_groups = builder.take_row_groups();
-    let offset_index = builder.take_offset_index();
 
-    parquet::file::metadata::ParquetMetaDataBuilder::new(stripped_file_metadata)
+    ParquetMetaDataBuilder::new(stripped_file_metadata)
         .set_row_groups(row_groups)
-        .set_offset_index(offset_index)
+        .set_page_index(page_index)
         .build()
 }
 
@@ -2537,6 +2576,7 @@ mod tests {
     use datafusion_expr::{col, lit};
     use datatypes::schema::ColumnSchema;
     use datatypes::vectors::Int64Vector;
+    use parquet::file::metadata::ColumnIndexBuilder;
     use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
     use puffin::file_metadata::FileMetadata;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
@@ -3301,29 +3341,134 @@ mod tests {
         assert!(Arc::ptr_eq(&region_metadata, &cached.region_metadata()));
     }
 
-    fn with_offset_indexes(metadata: ParquetMetaData) -> ParquetMetaData {
-        let offset_indexes = metadata
-            .row_groups()
-            .iter()
-            .map(|row_group| {
-                row_group
-                    .columns()
-                    .iter()
-                    .map(|_| OffsetIndexMetaData {
-                        page_locations: vec![PageLocation {
-                            offset: 42,
-                            compressed_page_size: 128,
-                            first_row_index: 0,
-                        }],
-                        unencoded_byte_array_data_bytes: None,
-                    })
-                    .collect()
-            })
-            .collect();
+    fn single_page_offset_index() -> OffsetIndexMetaData {
+        OffsetIndexMetaData {
+            page_locations: vec![PageLocation {
+                offset: 42,
+                compressed_page_size: 128,
+                first_row_index: 0,
+            }],
+            unencoded_byte_array_data_bytes: None,
+        }
+    }
+
+    fn two_row_group_metadata() -> ParquetMetaData {
+        let (metadata, _) = sst_parquet_meta();
+        let metadata = Arc::unwrap_or_clone(metadata);
+        let row_group = metadata.row_group(0).clone();
         metadata
             .into_builder()
-            .set_offset_index(Some(offset_indexes))
+            .set_row_groups(vec![row_group.clone(), row_group])
             .build()
+    }
+
+    fn with_offset_index_footer_locations(
+        metadata: ParquetMetaData,
+        offsets: [i64; 2],
+    ) -> ParquetMetaData {
+        let mut builder = metadata.into_builder();
+        let row_groups = builder
+            .take_row_groups()
+            .into_iter()
+            .zip(offsets)
+            .map(|(row_group, offset)| {
+                let mut row_group_builder = row_group.into_builder();
+                let columns = row_group_builder
+                    .take_columns()
+                    .into_iter()
+                    .map(|column| {
+                        column
+                            .into_builder()
+                            .set_offset_index_offset(Some(offset))
+                            .set_offset_index_length(Some(16))
+                            .build()
+                            .unwrap()
+                    })
+                    .collect();
+                row_group_builder
+                    .set_column_metadata(columns)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        builder.set_row_groups(row_groups).build()
+    }
+
+    fn with_offset_indexes(metadata: ParquetMetaData) -> ParquetMetaData {
+        let num_row_groups = metadata.num_row_groups();
+        let num_columns = metadata.file_metadata().schema_descr().num_columns();
+        let mut page_index = PageIndexBuilder::default();
+        page_index.allocate_offset_indexes(num_row_groups, num_columns);
+        for row_group_idx in 0..num_row_groups {
+            for column_idx in 0..num_columns {
+                page_index.put_offset_index(single_page_offset_index(), row_group_idx, column_idx);
+            }
+        }
+        metadata
+            .into_builder()
+            .set_page_index(Some(Arc::new(page_index.build())))
+            .build()
+    }
+
+    #[test]
+    fn test_strip_column_indexes_rebuilds_mixed_page_index() {
+        let metadata = two_row_group_metadata();
+        let mut page_index = PageIndexBuilder::default();
+        page_index.allocate_column_indexes(2, 1);
+        page_index.allocate_offset_indexes(2, 1);
+
+        let mut column_index = ColumnIndexBuilder::new(parquet::basic::Type::INT64);
+        column_index.append(
+            false,
+            1i64.to_le_bytes().to_vec(),
+            2i64.to_le_bytes().to_vec(),
+            0,
+            None,
+        );
+        let column_index = column_index.build().unwrap();
+        page_index.put_column_index(column_index.clone(), 0, 0);
+        page_index.put_column_index(column_index, 1, 0);
+        let offset_index = single_page_offset_index();
+        page_index.put_offset_index(offset_index.clone(), 0, 0);
+        let metadata = metadata
+            .into_builder()
+            .set_page_index(Some(Arc::new(page_index.build())))
+            .build();
+
+        let stripped = strip_column_indexes(metadata);
+        let page_index = stripped.page_index().expect("offset index retained");
+        assert!(!page_index.has_column_indexes());
+        assert!(page_index.has_offset_indexes());
+        assert_eq!(Some(&offset_index), page_index.offset_index(0, 0));
+        assert!(page_index.offset_index(1, 0).is_none());
+        assert!(page_index.column_index(0, 0).is_none());
+        assert!(page_index.as_any().downcast_ref::<PageIndex>().is_some());
+    }
+
+    #[test]
+    fn test_strip_column_indexes_reuses_offset_only_page_index() {
+        let metadata = two_row_group_metadata();
+        let mut page_index = PageIndexBuilder::default();
+        page_index.allocate_offset_indexes(2, 1);
+        page_index.put_offset_index(single_page_offset_index(), 0, 0);
+        let original = Arc::new(page_index.build()) as Arc<dyn PageIndexProvider>;
+        let metadata = metadata
+            .into_builder()
+            .set_page_index(Some(original.clone()))
+            .build();
+
+        let stripped = strip_column_indexes(metadata);
+        let kept = stripped.page_index().expect("offset index retained");
+        assert!(Arc::ptr_eq(&original, kept));
+        assert!(kept.has_offset_indexes());
+        assert!(!kept.has_column_indexes());
+        assert!(kept.offset_index(0, 0).is_some());
+        assert!(kept.offset_index(1, 0).is_none());
+        assert!(kept.as_any().downcast_ref::<PageIndex>().is_some());
+
+        let stripped = strip_region_metadata_from_parquet(stripped);
+        let kept = stripped.page_index().expect("offset index retained");
+        assert!(Arc::ptr_eq(&original, kept));
     }
 
     #[tokio::test]
@@ -3352,6 +3497,7 @@ mod tests {
 
         // Retain only the compact form so the lookup must exercise decompression and decoding.
         cache.put_compact_sst_meta(file_id, prepared.compact);
+        drop(prepared.decoded);
         let mut metrics = MetadataCacheMetrics::default();
         let cached = cache
             .get_sst_meta_data(
@@ -3369,7 +3515,12 @@ mod tests {
             expected_rows,
             cached.parquet_metadata.file_metadata().num_rows()
         );
-        assert!(cached.parquet_metadata.offset_index().is_some());
+        assert!(
+            cached
+                .parquet_metadata
+                .page_index()
+                .is_some_and(|page_index| page_index.has_offset_indexes())
+        );
         assert!(
             cache
                 .sst_decoded_meta_cache
@@ -3390,6 +3541,62 @@ mod tests {
                     .iter()
                     .all(|key_value| key_value.key != PARQUET_METADATA_KEY))
         );
+    }
+
+    #[tokio::test]
+    async fn test_compact_sst_meta_decodes_sparse_offset_index_with_stale_location() {
+        const SECOND_OFFSET: i64 = 1 << 30;
+        let cache = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build();
+        let region_id = RegionId::new(1, 1);
+        let file_id = RegionFileId::new(region_id, FileId::random());
+        let metadata = two_row_group_metadata();
+        let metadata = with_offset_index_footer_locations(metadata, [4096, SECOND_OFFSET]);
+        let mut page_index = PageIndexBuilder::default();
+        page_index.allocate_offset_indexes(2, 1);
+        let expected_offset_index = single_page_offset_index();
+        page_index.put_offset_index(expected_offset_index.clone(), 0, 0);
+        let metadata = metadata
+            .into_builder()
+            .set_page_index(Some(Arc::new(page_index.build())))
+            .build();
+
+        let prepared = prepare_sst_meta(
+            "test.parquet",
+            metadata,
+            None,
+            PageIndexPolicy::Optional,
+            &common_runtime::global_runtime(),
+        )
+        .await
+        .unwrap();
+        let SstMetaPreparation::Prepared(prepared) = prepared else {
+            panic!("valid metadata should produce a compact cache entry");
+        };
+        assert!(prepared.compact.decoded_size < SECOND_OFFSET as usize);
+        cache.put_compact_sst_meta(file_id, prepared.compact);
+        drop(prepared.decoded);
+
+        let mut metrics = MetadataCacheMetrics::default();
+        let cached = cache
+            .get_sst_meta_data(
+                file_id,
+                &mut metrics,
+                PageIndexPolicy::Optional,
+                &common_runtime::global_runtime(),
+            )
+            .await
+            .expect("compact metadata must decode after the decoded reference is dropped");
+        assert_eq!(1, metrics.mem_cache_hit);
+        assert_eq!(0, metrics.cache_miss);
+        let page_index = cached
+            .parquet_metadata
+            .page_index()
+            .expect("sparse offset index must survive compact decoding");
+        assert!(page_index.has_offset_indexes());
+        assert_eq!(Some(&expected_offset_index), page_index.offset_index(0, 0));
+        assert!(page_index.offset_index(1, 0).is_none());
     }
 
     #[tokio::test]
