@@ -624,16 +624,26 @@ mod test {
 
     #[test]
     fn single_input_region_scan_rejects_global_and_grouping_set_aggregates() {
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+
         let make_aggregate = |group_by| {
             let input = unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default);
+            let schema = input.schema();
+            let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+                .schema(schema.clone())
+                .alias("count")
+                .build()
+                .unwrap();
             Arc::new(
                 AggregateExec::try_new(
                     AggregateMode::Single,
                     group_by,
-                    vec![],
-                    vec![],
-                    input.clone(),
-                    input.schema(),
+                    vec![Arc::new(count)],
+                    vec![None],
+                    input,
+                    schema,
                 )
                 .unwrap(),
             ) as Arc<dyn ExecutionPlan>
