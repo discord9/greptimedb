@@ -184,14 +184,15 @@ SELECT candidate.files = baseline.files AS same_count,
 FROM candidate CROSS JOIN baseline;
 
 -- Timezone-bearing implicit casts must remain on the frontend.
+-- 08:00:00.003 at +08:00 is 3 ms after the epoch, so only the first two files match.
 -- The inner LIMIT blocks aggregate pushdown without truncating the fixture.
 WITH candidate AS (
-  SELECT COUNT(*) FILTER (WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')) AS files,
-    SUM(file_size) FILTER (WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')) AS bytes
+  SELECT COUNT(*) FILTER (WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')) AS files,
+    SUM(file_size) FILTER (WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')) AS bytes
   FROM information_schema.ssts_manifest
 ), fallback AS (
-  SELECT COUNT(*) FILTER (WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')) AS files,
-    SUM(file_size) FILTER (WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')) AS bytes
+  SELECT COUNT(*) FILTER (WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')) AS files,
+    SUM(file_size) FILTER (WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')) AS bytes
   FROM (SELECT * FROM information_schema.ssts_manifest LIMIT 1000)
 )
 SELECT candidate.files, fallback.files AS expected_files,
@@ -203,11 +204,11 @@ FROM candidate CROSS JOIN fallback;
 WITH candidate AS (
   SELECT COUNT(*) AS files, SUM(file_size) AS bytes
   FROM information_schema.ssts_manifest
-  WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')
+  WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')
 ), fallback AS (
   SELECT COUNT(*) AS files, SUM(file_size) AS bytes
   FROM (SELECT * FROM information_schema.ssts_manifest LIMIT 1000)
-  WHERE min_ts < arrow_cast('1970-01-01T04:00:00', 'Timestamp(Nanosecond, Some("+08:00"))')
+  WHERE min_ts < arrow_cast('1970-01-01T08:00:00.003', 'Timestamp(Nanosecond, Some("+08:00"))')
 )
 SELECT candidate.files, fallback.files AS expected_files,
   candidate.files = fallback.files AS same_count,
