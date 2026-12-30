@@ -38,7 +38,7 @@ SELECT k, corr(v, v2) FROM aggr GROUP BY k ORDER BY k;
 | k | corr(aggr.v,aggr.v2) |
 +---+----------------------+
 | 1 |                      |
-| 2 | 0.9988445981121536   |
+| 2 | 0.9988445981121532   |
 +---+----------------------+
 
 SELECT corr(v, v2) FROM aggr;

@@ -349,11 +349,14 @@ ORDER BY b.b_id;
 | stage | node | plan_|
 +-+-+-+
 | 0_| 0_|_SortPreservingMergeExec: [b_id@0 ASC NULLS LAST] REDACTED
-|_|_|_ProjectionExec: expr=[b_id@0 as b_id, count(Int64(1))@1 as probe_rows, count(DISTINCT b.b_noise)@2 as distinct_noise] REDACTED
 |_|_|_SortExec: expr=[b_id@0 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
-|_|_|_AggregateExec: mode=FinalPartitioned, gby=[b_id@0 as b_id], aggr=[count(Int64(1)), count(DISTINCT b.b_noise)] REDACTED
+|_|_|_ProjectionExec: expr=[b_id@0 as b_id, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as probe_rows, count(alias1)@2 as distinct_noise] REDACTED
+|_|_|_AggregateExec: mode=FinalPartitioned, gby=[b_id@0 as b_id], aggr=[sum(alias2), count(alias1)] REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_AggregateExec: mode=Partial, gby=[b_id@0 as b_id], aggr=[count(Int64(1)), count(DISTINCT b.b_noise)] REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[b_id@0 as b_id], aggr=[sum(alias2), count(alias1)] REDACTED
+|_|_|_AggregateExec: mode=FinalPartitioned, gby=[b_id@0 as b_id, alias1@1 as alias1], aggr=[count(1) as alias2] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[b_id@0 as b_id, b_noise@1 as alias1], aggr=[count(1) as alias2] REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_ProjectionExec: expr=[b_id@2 as b_id, b_noise@5 as b_noise] REDACTED
 |_|_|_MergeScanExec: REDACTED
