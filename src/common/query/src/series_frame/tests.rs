@@ -1553,7 +1553,7 @@ async fn frame_application_metadata_is_stable_and_schema_change_rejected() {
     )
     .unwrap();
     let mut application_metadata = base_schema.metadata().clone();
-    application_metadata.insert("app".into(), "v1".into());
+    application_metadata.insert("app", "v1");
     let declared = Arc::new(
         (*base_schema)
             .clone()
@@ -1600,7 +1600,7 @@ async fn frame_application_metadata_is_stable_and_schema_change_rejected() {
     for changed_value in [Some("v2"), None] {
         let mut changed = application_metadata.clone();
         if let Some(value) = changed_value {
-            changed.insert("app".into(), value.into());
+            changed.insert("app", value);
         } else {
             changed.remove("app");
         }
@@ -3451,14 +3451,14 @@ async fn unpack_rejects_unrelated_metadata_drift_and_empty_schema_changes() {
     .remove(0);
 
     let mut unrelated = base.metadata().clone();
-    unrelated.insert("app.unrelated".into(), "x".into());
+    unrelated.insert("app.unrelated", "x");
     // The current layout is `v1`, so a frame that declares `v2` is the drift here.
     let mut reserved = base.metadata().clone();
-    reserved.insert("greptime.series.layout".into(), "v2".into());
+    reserved.insert("greptime.series.layout", "v2");
     let mut renamed = base.metadata().clone();
-    renamed.insert("app.renamed".into(), "y".into());
+    renamed.insert("app.renamed", "y");
     let mut different_ordering = base.metadata().clone();
-    different_ordering.insert("greptime.series.ordering".into(), "interleaved".into());
+    different_ordering.insert("greptime.series.ordering", "interleaved");
 
     let cases: [(&str, Arc<datatypes::arrow::datatypes::Schema>, bool); 4] = [
         (
