@@ -2818,13 +2818,13 @@ pub(crate) struct PhysicalFilterContext {
     dynamic: Option<Arc<DynamicFilterPhysicalExpr>>,
     /// Cache identity of the original logical expression, when needed.
     cache_expr: Option<Arc<Expr>>,
-    /// Id of the column to evaluate.
+    /// Id of the first column to evaluate.
     column_id: ColumnId,
-    /// Name of the column to evaluate.
+    /// Name of the first column to evaluate.
     column_name: String,
-    /// Semantic type of the column.
+    /// Semantic type of the first column.
     semantic_type: SemanticType,
-    /// Schema containing only the referenced column.
+    /// Schema containing the referenced column(s) in column order.
     schema: SchemaRef,
     /// Whether the filter is immutable across queries.
     immutable: bool,
@@ -2834,8 +2834,8 @@ pub(crate) struct PhysicalFilterContext {
 
 /// A stable snapshot of the expression a producer published for a dynamic filter.
 ///
-/// The expression is rebound to the single-column prefilter schema and is only
-/// trustworthy while the producer stays at `generation`. See
+/// The expression is rebound to the prefilter schema of all its declared columns and is
+/// only trustworthy while the producer stays at `generation`. See
 /// [`PhysicalFilterContext::capture_dynamic_snapshot`] for the producer contract this
 /// snapshot depends on.
 #[derive(Clone)]
@@ -2932,14 +2932,16 @@ impl PhysicalFilterContext {
     /// Creates a context for a producer-owned dynamic filter.
     ///
     /// Unlike [`Self::new_opt_with_bindings`], the expression is built by the producer (for example a
-    /// single-key `HashJoin`) against its own input schema, so this constructor admits only
-    /// filters whose declared dependencies are the filter column itself, and rebinds that
-    /// column to the single-column prefilter schema. It does not restrict the shape of the
-    /// published expression: the whole expression is evaluated as-is.
+    /// single- or multi-key `HashJoin`) against its own input schema, so this constructor
+    /// admits the distinct columns its declared children reference and rebinds the whole
+    /// published expression to one prefilter schema containing all of them. It does not
+    /// split the expression into per-column filters or restrict its shape: the whole
+    /// expression is evaluated as-is, so relations between the columns are preserved.
     ///
-    /// Returns `None` when the dependencies are not exactly the filter column, or when
-    /// the SST and the expected metadata disagree on the column's identity or type. The
-    /// prefilter then keeps every row.
+    /// Returns `None` when no declared column exists, or when the SST and the expected
+    /// metadata disagree on any declared column's identity (id and name), semantic type,
+    /// or type, or when the read format cannot provide that column with the same type.
+    /// The prefilter then keeps every row.
     pub(crate) fn new_dynamic(
         sst_meta: &RegionMetadataRef,
         expected_meta: Option<&RegionMetadata>,
@@ -2948,25 +2950,38 @@ impl PhysicalFilterContext {
     ) -> Option<Self> {
         // The columns a dynamic filter may reference are fixed when it is created, so
         // they decide admission before any expression is published.
-        let column_name = Self::single_dynamic_column(handle)?;
-        let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
-        let (_, field) = read_format.arrow_schema().column_with_name(&column_name)?;
-        // The prefilter batch must carry the type the producer built its expression
-        // against. A changed type (an altered column, or a tag column that the flat
-        // format dictionary-encodes) would fail the comparison or silently compare
-        // across types.
-        if *field.data_type() != column_metadata.column_schema.data_type.as_arrow_type() {
-            return None;
+        let column_names = Self::dynamic_column_names(handle)?;
+        let mut fields = Vec::with_capacity(column_names.len());
+        let mut first_column = None;
+        for column_name in column_names {
+            let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
+            let (_, field) = read_format.arrow_schema().column_with_name(&column_name)?;
+            // The prefilter batch must carry the type the producer built its expression
+            // against. A changed type (an altered column, or a tag column that the flat
+            // format dictionary-encodes) would fail the comparison or silently compare
+            // across types.
+            if *field.data_type() != column_metadata.column_schema.data_type.as_arrow_type() {
+                return None;
+            }
+            if first_column.is_none() {
+                first_column = Some((
+                    column_metadata.column_id,
+                    column_name,
+                    column_metadata.semantic_type,
+                ));
+            }
+            fields.push(field.clone());
         }
-        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let (column_id, column_name, semantic_type) = first_column?;
+        let schema = Arc::new(ArrowSchema::new(fields));
 
         Some(Self {
             filter: None,
             dynamic: Some(Arc::clone(handle)),
             cache_expr: None,
-            column_id: column_metadata.column_id,
+            column_id,
             column_name,
-            semantic_type: column_metadata.semantic_type,
+            semantic_type,
             schema,
             // The producer republishes the expression while the scan runs.
             immutable: false,
@@ -2979,8 +2994,9 @@ impl PhysicalFilterContext {
     /// Returns `None` for a static filter, and whenever no trustworthy snapshot exists:
     /// the producer updated the filter while the snapshot was taken (the generation read
     /// before and after [`DynamicFilterPhysicalExpr::current`] differs), or the published
-    /// expression cannot be rebound to the single-column prefilter schema, which includes
-    /// every reference outside this filter's column. Callers must keep every row then.
+    /// expression cannot be rebound to the prefilter schema built from this filter's
+    /// declared columns, which includes every reference outside those columns. Callers
+    /// must keep every row then.
     ///
     /// # Producer contract
     ///
@@ -3047,7 +3063,9 @@ impl PhysicalFilterContext {
                 // Checks if the column is present in the SST metadata. We still uses the
                 // column from the expected metadata.
                 let sst_column = sst_meta.column_by_id(column.column_id)?;
-                debug_assert_eq!(column.semantic_type, sst_column.semantic_type);
+                if column.semantic_type != sst_column.semantic_type {
+                    return None;
+                }
                 // Physical exprs reference the column by the expected name; a renamed
                 // column keeps its old name in the SST.
                 if sst_column.column_schema.name != column_name {
@@ -3067,23 +3085,31 @@ impl PhysicalFilterContext {
         }
     }
 
-    /// Returns the single column all declared dependencies of a dynamic filter read.
+    /// Returns at most two distinct columns read by a dynamic filter,
+    /// in declaration order.
     ///
-    /// A multi-key producer publishes one filter over several key columns; such a filter
-    /// cannot be evaluated on a single-column prefilter batch, so it is rejected.
-    fn single_dynamic_column(handle: &DynamicFilterPhysicalExpr) -> Option<String> {
-        let mut column_name = None;
+    /// A multi-key producer declares one child per key column. All of them are rebound
+    /// together into one multi-column prefilter schema, so the filter remains a single
+    /// expression over all its declared columns. Columns found within one child are sorted
+    /// by name so the schema order is deterministic.
+    fn dynamic_column_names(handle: &DynamicFilterPhysicalExpr) -> Option<Vec<String>> {
+        let mut declared: Vec<(String, usize)> = Vec::new();
         for child in handle.children() {
-            for column in collect_columns(child) {
-                match &column_name {
-                    Some(name) if *name != column.name() => return None,
-                    Some(_) => {}
-                    None => column_name = Some(column.name().to_string()),
+            let mut columns = collect_columns(child).into_iter().collect::<Vec<_>>();
+            columns.sort_by(|a, b| a.name().cmp(b.name()));
+            for column in columns {
+                if let Some((_, index)) = declared.iter().find(|(name, _)| name == column.name()) {
+                    if *index != column.index() {
+                        return None;
+                    }
+                } else if declared.len() == 2 {
+                    return None;
+                } else {
+                    declared.push((column.name().to_string(), column.index()));
                 }
             }
         }
-
-        column_name
+        (!declared.is_empty()).then(|| declared.into_iter().map(|(name, _)| name).collect())
     }
 
     /// Returns true if the expression is a variant we want to evaluate as a
@@ -3133,22 +3159,36 @@ impl PhysicalFilterContext {
         self.cache_expr.as_ref()
     }
 
-    /// Returns the column id.
+    /// Returns the names of the columns the filter reads, in schema order.
+    ///
+    /// The schema's fields are the column order for both static filters (one field) and
+    /// dynamic multi-column filters (one field per declared column).
+    pub(crate) fn column_names(&self) -> impl Iterator<Item = &str> {
+        self.schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+    }
+
+    /// Returns the id of the first column.
     pub(crate) fn column_id(&self) -> ColumnId {
         self.column_id
     }
 
-    /// Returns the column name.
+    /// Returns the name of the first column.
+    ///
+    /// A dynamic filter can read more than one column; use [`Self::column_names`] for all
+    /// of them.
     pub(crate) fn column_name(&self) -> &str {
         &self.column_name
     }
 
-    /// Returns the semantic type of the column.
+    /// Returns the semantic type of the first column.
     pub(crate) fn semantic_type(&self) -> SemanticType {
         self.semantic_type
     }
 
-    /// Returns the schema containing only the referenced column.
+    /// Returns the schema containing the referenced column(s) in column order.
     pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -4457,7 +4497,28 @@ mod tests {
         }
         writer.close().unwrap();
 
-        let file_handle = sst_file_handle(0, num_row_groups * rows_per_group);
+        prefilter_test_builder_from_parts(
+            object_store,
+            metadata,
+            bytes,
+            rows_per_group * num_row_groups,
+            page_index_policy,
+            predicate,
+            cache_strategy,
+        )
+        .await
+    }
+
+    async fn prefilter_test_builder_from_parts(
+        object_store: ObjectStore,
+        metadata: Arc<RegionMetadata>,
+        bytes: Vec<u8>,
+        total_rows: i64,
+        page_index_policy: PageIndexPolicy,
+        predicate: Predicate,
+        cache_strategy: CacheStrategy,
+    ) -> (RowGroupReaderBuilder, Arc<RegionMetadata>) {
+        let file_handle = sst_file_handle(0, total_rows);
         let file_path = file_handle.file_path("prefilter_test", PathType::Bare);
         let file_size = bytes.len() as u64;
         object_store.write(&file_path, bytes).await.unwrap();
@@ -4533,6 +4594,57 @@ mod tests {
             },
             metadata,
         )
+    }
+
+    /// Builds one two-field SST row group and the reader builder for a two-column dynamic
+    /// filter predicate.
+    async fn two_field_prefilter_test_builder(
+        predicate: Predicate,
+        rows: &[(u64, u64)],
+    ) -> (RowGroupReaderBuilder, Arc<RegionMetadata>) {
+        let metadata = two_field_metadata();
+        let (field_0, field_1): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+        let timestamps: Vec<_> = (0..rows.len() as i64).collect();
+        let mut primary_key = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in rows {
+            primary_key
+                .append(crate::test_util::sst_util::new_sparse_primary_key(
+                    &["a", "x"],
+                    &metadata,
+                    1,
+                    100,
+                ))
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            crate::sst::to_flat_sst_arrow_schema(
+                &metadata,
+                &crate::sst::FlatSchemaOptions::from_encoding(PrimaryKeyEncoding::Sparse),
+            ),
+            vec![
+                Arc::new(UInt64Array::from(field_0)) as ArrayRef,
+                Arc::new(UInt64Array::from(field_1)) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(timestamps)) as ArrayRef,
+                Arc::new(primary_key.finish()) as ArrayRef,
+                Arc::new(UInt64Array::from_value(1, rows.len())) as ArrayRef,
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows.len())) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        prefilter_test_builder_from_parts(
+            ObjectStore::new(Memory::default()).unwrap(),
+            metadata,
+            bytes,
+            rows.len() as i64,
+            PageIndexPolicy::Skip,
+            predicate,
+            CacheStrategy::Disabled,
+        )
+        .await
     }
 
     /// A row group whose filters are already proven by its statistics keeps the incoming
@@ -5074,6 +5186,42 @@ mod tests {
         );
     }
 
+    /// A two-column `HashTableLookup` published by a two-key `HashJoin` is evaluated as
+    /// one expression over both columns. The build side holds `(1, 2)` and `(2, 1)`; rows
+    /// holding `(1, 1)` or `(2, 2)` must not survive, which any per-column split would
+    /// wrongly keep.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_execute_prefilter_two_column_hash_lookup_keeps_only_build_pairs() {
+        let rows = [(1, 1), (2, 2), (1, 2), (2, 1), (3, 2), (1, 3)];
+        let build_pairs = [(1_u64, 2_u64), (2, 1)];
+        let published = two_key_hash_lookup_expr(&build_pairs, &SeededRandomState::with_seed(0));
+        assert_eq!("hash_lookup", published.to_string());
+        let handle = new_dynamic_filter(published, &[("field_0", 3), ("field_1", 4)]);
+
+        let (reader_builder, _) = two_field_prefilter_test_builder(
+            Predicate::with_dyn_filters(vec![], vec![handle]),
+            &rows,
+        )
+        .await;
+
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![
+                RowSelector::skip(2),
+                RowSelector::select(2),
+                RowSelector::skip(2),
+            ]),
+            result.refined_selection,
+            "only the two build-side pairs may survive"
+        );
+        let (selected_batches, _) =
+            read_test_row_group(&reader_builder, 0, Some(result.refined_selection)).await;
+        assert_eq!(
+            vec![(1, 2), (2, 1)],
+            test_two_field_values(&selected_batches)
+        );
+    }
+
     /// A multi-page row group returns the same rows for the rows a dynamic prefilter
     /// selects, and the projected reader fetches fewer bytes for them.
     ///
@@ -5262,6 +5410,22 @@ mod tests {
                     .values()
                     .to_vec()
             })
+            .collect()
+    }
+
+    fn test_two_field_values(batches: &[RecordBatch]) -> Vec<(u64, u64)> {
+        let values = |batch: &RecordBatch, index: usize| {
+            batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        batches
+            .iter()
+            .flat_map(|batch| values(batch, 0).into_iter().zip(values(batch, 1)))
             .collect()
     }
 
@@ -6373,6 +6537,50 @@ mod tests {
         ]))
     }
 
+    /// The two-field test metadata: the sparse fixture plus a second flat uint64 field.
+    fn two_field_metadata() -> RegionMetadataRef {
+        let mut builder = RegionMetadataBuilder::from_existing(
+            crate::test_util::sst_util::sst_region_metadata_with_encoding(
+                PrimaryKeyEncoding::Sparse,
+            ),
+        );
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "field_1".to_string(),
+                ConcreteDataType::uint64_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Field,
+            column_id: 4,
+        });
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn edit_metadata_column(
+        metadata: &RegionMetadata,
+        name: &str,
+        edit: impl Fn(&mut ColumnMetadata),
+    ) -> RegionMetadataRef {
+        let mut metadata = metadata.clone();
+        for column in metadata.column_metadatas.iter_mut() {
+            if column.column_schema.name == name {
+                edit(column);
+            }
+        }
+        Arc::new(metadata)
+    }
+
+    /// The producer's input schema for the two-field tests.
+    fn two_field_producer_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("tag_0", DataType::Utf8, true),
+            Field::new("tag_1", DataType::Utf8, true),
+            Field::new("ts", DataType::UInt64, true),
+            Field::new("field_0", DataType::UInt64, true),
+            Field::new("field_1", DataType::UInt64, true),
+        ]))
+    }
+
     fn full_read_format(metadata: &RegionMetadataRef) -> FlatReadFormat {
         FlatReadFormat::new(
             metadata.clone(),
@@ -6384,6 +6592,20 @@ mod tests {
         .unwrap()
     }
 
+    /// Creates a dynamic filter with `published`, declaring `keys` as its children.
+    fn new_dynamic_filter(
+        published: Arc<dyn PhysicalExpr>,
+        keys: &[(&str, usize)],
+    ) -> Arc<DynamicFilterPhysicalExpr> {
+        let children = keys
+            .iter()
+            .map(|(name, index)| Arc::new(Column::new(name, *index)) as Arc<dyn PhysicalExpr>)
+            .collect();
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(children, physical_lit(true)));
+        handle.update(published).unwrap();
+        handle
+    }
+
     /// Creates the dynamic filter a single-key `HashJoin` produces: the probe key is
     /// declared as the filter's only child at the producer's column index, the
     /// placeholder is `true`, and `published` is what the build side sends once known.
@@ -6391,34 +6613,59 @@ mod tests {
         producer_schema: &SchemaRef,
         published: &Expr,
     ) -> Arc<DynamicFilterPhysicalExpr> {
-        let key = Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>;
-        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![key],
-            physical_lit(true),
-        ));
-        let published = Predicate::to_physical_expr(published, producer_schema).unwrap();
-        handle.update(published).unwrap();
-        handle
+        new_dynamic_filter(
+            Predicate::to_physical_expr(published, producer_schema).unwrap(),
+            &[("field_0", 3)],
+        )
     }
 
-    /// Returns a hash-table lookup over the probe key that contains `keys`, i.e. one
-    /// build partition of a `HashJoin` that picked the hash-map pushdown strategy.
-    fn hash_lookup_expr(keys: &[u64], seed: &SeededRandomState) -> Arc<dyn PhysicalExpr> {
+    /// Returns a hash-table lookup over `columns` whose map contains the hash of `keys`.
+    fn hash_lookup_expr_for(
+        columns: &[(&str, usize)],
+        keys: &[ArrayRef],
+        seed: &SeededRandomState,
+    ) -> Arc<dyn PhysicalExpr> {
         // The lookup compares hashes computed with the seed the producer built its map
         // with, so the map is filled with the same `create_hashes` output.
-        let keys: ArrayRef = Arc::new(UInt64Array::from(keys.to_vec()));
-        let mut hashes = vec![0_u64; keys.len()];
-        create_hashes([keys], seed.random_state(), &mut hashes).unwrap();
+        let rows = keys.first().map_or(0, |keys| keys.len());
+        let mut hashes = vec![0_u64; rows];
+        create_hashes(keys.iter().cloned(), seed.random_state(), &mut hashes).unwrap();
         let mut map = JoinHashMapU32::with_capacity(hashes.len().max(1));
         map.update_from_iter(Box::new(hashes.iter().enumerate()), 0);
+        let columns = columns
+            .iter()
+            .map(|(name, index)| Arc::new(Column::new(name, *index)) as Arc<dyn PhysicalExpr>)
+            .collect();
 
         Arc::new(HashTableLookupExpr::new(
-            vec![Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>],
+            columns,
             seed.clone(),
             Arc::new(Map::HashMap(Box::new(map))),
             "hash_lookup".to_string(),
             None,
         ))
+    }
+
+    /// Returns a hash-table lookup over the probe key that contains `keys`, i.e. one
+    /// build partition of a `HashJoin` that picked the hash-map pushdown strategy.
+    fn hash_lookup_expr(keys: &[u64], seed: &SeededRandomState) -> Arc<dyn PhysicalExpr> {
+        let keys: ArrayRef = Arc::new(UInt64Array::from(keys.to_vec()));
+        hash_lookup_expr_for(&[("field_0", 3)], &[keys], seed)
+    }
+
+    /// Returns a hash-table lookup over both probe keys that contains `key_pairs`, i.e.
+    /// one build partition of a two-key `HashJoin` that picked the hash-map strategy.
+    fn two_key_hash_lookup_expr(
+        key_pairs: &[(u64, u64)],
+        seed: &SeededRandomState,
+    ) -> Arc<dyn PhysicalExpr> {
+        let keys_0: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+            key_pairs.iter().map(|(key, _)| *key),
+        ));
+        let keys_1: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+            key_pairs.iter().map(|(_, key)| *key),
+        ));
+        hash_lookup_expr_for(&[("field_0", 3), ("field_1", 4)], &[keys_0, keys_1], seed)
     }
 
     /// The dynamic filter a partitioned `HashJoin` publishes once every build partition
@@ -6567,53 +6814,116 @@ mod tests {
         }
     }
 
+    /// Declared column order and batch column order differ; the asymmetric predicate
+    /// verifies that both columns bind by identity instead of position.
     #[test]
-    fn test_dynamic_filter_context_keeps_all_without_a_single_filter_column() {
-        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+    fn test_dynamic_filter_context_rebinds_multicolumn_in_wrong_column_order() {
+        let metadata = two_field_metadata();
         let read_format = full_read_format(&metadata);
-        let producer_schema = dynamic_producer_schema();
-
-        // A two-key producer declares both keys, so the filter cannot be evaluated on a
-        // single-column prefilter batch.
-        let multi_key = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![
-                Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>,
-                Arc::new(Column::new("ts", 2)) as Arc<dyn PhysicalExpr>,
-            ],
-            physical_lit(true),
-        ));
-        assert!(
-            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &multi_key).is_none()
+        let producer_schema = two_field_producer_schema();
+        let published = col("field_0").gt(col("field_1"));
+        let handle = new_dynamic_filter(
+            Predicate::to_physical_expr(&published, &producer_schema).unwrap(),
+            &[("field_1", 4), ("field_0", 3)],
         );
 
-        let published = col("field_0").in_list(vec![lit(1_u64)], false);
-        let handle = new_hash_join_dynamic_filter(&producer_schema, &published);
-
-        // The expected metadata points the filter column at an id the SST does not have.
-        let mut missing = (*metadata).clone();
-        for column in missing.column_metadatas.iter_mut() {
-            if column.column_schema.name == "field_0" {
-                column.column_id = 20;
-            }
-        }
-        let missing = Arc::new(missing);
-        assert!(
-            PhysicalFilterContext::new_dynamic(
-                &metadata,
-                Some(missing.as_ref()),
-                &read_format,
-                &handle
-            )
-            .is_none()
-        );
-
-        // A producer that publishes a wider expression after admission keeps every row:
-        // the snapshot is rejected instead of evaluated against the wrong columns.
         let ctx =
             PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
-        let widened =
-            Predicate::to_physical_expr(&published.and(col("ts").gt(lit(0_u64))), &producer_schema)
-                .unwrap();
+        assert_eq!(
+            vec!["field_1", "field_0"],
+            ctx.column_names().collect::<Vec<_>>()
+        );
+
+        let snapshot = ctx.capture_dynamic_snapshot().unwrap();
+        assert!(ctx.dynamic_snapshot_is_current(&snapshot));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "field_0",
+                Arc::new(UInt64Array::from(vec![1, 3, 2, 4, 5])) as ArrayRef,
+            ),
+            (
+                "field_1",
+                Arc::new(UInt64Array::from(vec![2, 2, 3, 1, 5])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mask = evaluate_physical_mask(&batch, &ctx, &snapshot.expr, "test").unwrap();
+        assert_eq!(
+            vec![false, true, false, true, false],
+            mask.iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_dynamic_filter_context_requires_valid_multicolumns() {
+        let metadata = two_field_metadata();
+        let read_format = full_read_format(&metadata);
+        let producer_schema = two_field_producer_schema();
+        let published = col("field_0").gt(col("field_1"));
+        let handle = new_dynamic_filter(
+            Predicate::to_physical_expr(&published, &producer_schema).unwrap(),
+            &[("field_0", 3), ("field_1", 4)],
+        );
+        let rejected = |sst: &RegionMetadataRef, expected: &RegionMetadata| {
+            PhysicalFilterContext::new_dynamic(sst, Some(expected), &read_format, &handle).is_none()
+        };
+
+        // Same name with a different index, and a third distinct key, are rejected.
+        for names in [
+            ["field_0", "field_0", "field_1"],
+            ["field_0", "field_1", "ts"],
+        ] {
+            let children = names
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>)
+                .collect();
+            let ambiguous_or_wide = DynamicFilterPhysicalExpr::new(children, physical_lit(true));
+            assert!(PhysicalFilterContext::dynamic_column_names(&ambiguous_or_wide).is_none());
+        }
+
+        let missing = Arc::new(
+            crate::test_util::sst_util::sst_region_metadata_with_encoding(
+                PrimaryKeyEncoding::Sparse,
+            ),
+        );
+        assert!(rejected(&metadata, missing.as_ref()));
+
+        let missing_id = edit_metadata_column(&metadata, "field_1", |column| column.column_id = 20);
+        let type_changed = edit_metadata_column(&metadata, "field_1", |column| {
+            column.column_schema.data_type = ConcreteDataType::int64_datatype();
+        });
+        let semantic_changed = edit_metadata_column(&metadata, "field_1", |column| {
+            column.semantic_type = SemanticType::Tag;
+        });
+        for expected in [missing_id, type_changed, semantic_changed] {
+            assert!(rejected(&metadata, expected.as_ref()));
+        }
+
+        // The SST keeps the pre-rename name for the second column's id.
+        let sst_renamed = edit_metadata_column(&metadata, "field_1", |column| {
+            column.column_schema.name = "field_old".to_string();
+        });
+        assert!(rejected(&sst_renamed, metadata.as_ref()));
+
+        let ctx =
+            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
+        let snapshot = ctx.capture_dynamic_snapshot().unwrap();
+        // A batch missing one declared column fails evaluation; the dynamic prefilter
+        // path treats that as a miss and keeps every row.
+        let batch = RecordBatch::try_from_iter([(
+            "field_0",
+            Arc::new(UInt64Array::from(vec![0, 1])) as ArrayRef,
+        )])
+        .unwrap();
+        assert!(evaluate_physical_mask(&batch, &ctx, &snapshot.expr, "test").is_err());
+
+        // A published expression referencing an undeclared column cannot be rebound.
+        let widened = Predicate::to_physical_expr(
+            &published.clone().and(col("ts").gt(lit(0_u64))),
+            &producer_schema,
+        )
+        .unwrap();
         handle.update(widened).unwrap();
         assert!(ctx.capture_dynamic_snapshot().is_none());
     }

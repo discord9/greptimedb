@@ -359,11 +359,11 @@ pub(crate) fn build_bulk_filter_plan(
 /// precise-filter path when the scan time range covers the SST. When predicate
 /// prefiltering is disabled, all simple filters remain on the normal path instead.
 ///
-/// Producer-owned dynamic filters, such as the membership filter a single-key `HashJoin`
-/// publishes, are admitted the same best-effort way, from their published physical
-/// expression instead of a logical [`Expr`]: see [`PhysicalFilterContext::new_dynamic`].
-/// Their masks are never cached, because the producer may republish the expression
-/// between row groups.
+/// Producer-owned dynamic filters, such as the membership filter a `HashJoin` publishes,
+/// are admitted the same best-effort way, from their published physical expression instead
+/// of a logical [`Expr`]: see [`PhysicalFilterContext::new_dynamic`]. A multi-key filter
+/// is evaluated as one expression over all of its declared columns. Their masks are never
+/// cached, because the producer may republish the expression between row groups.
 ///
 /// When a file-local JSON2 binding rewrote a predicate subtree to an internal column, its
 /// filter is admitted so the pass reads only the columns of that path -- its materialized
@@ -527,10 +527,15 @@ pub(crate) fn build_reader_filter_plan(
     // selection shrinks before the full projection is read. A dynamic filter never
     // replaces the live filter above the scan, and its mask is never cached.
     let dyn_filters = predicate.dyn_filters();
+    let metadata_for_columns = expected_metadata.unwrap_or(metadata.as_ref());
     for handle in dyn_filters.iter() {
         if let Some(filter) =
             PhysicalFilterContext::new_dynamic(metadata, expected_metadata, read_format, handle)
-            && can_direct_prefilter(filter.semantic_type())
+            && filter.schema().fields().iter().all(|field| {
+                metadata_for_columns
+                    .column_by_name(field.name())
+                    .is_some_and(|column| can_direct_prefilter(column.semantic_type))
+            })
         {
             prefilter_physical_filters.push(filter);
         }
@@ -713,7 +718,7 @@ impl PrefilterContextBuilder {
 
         for filter_ctx in &physical_filters {
             if filter_ctx.leaf_binding().is_none() {
-                prefilter_column_names.insert(filter_ctx.column_name().to_string());
+                prefilter_column_names.extend(filter_ctx.column_names().map(str::to_string));
             }
         }
 
@@ -767,6 +772,22 @@ impl PrefilterContextBuilder {
             read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
 
         if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
+            // A two-key candidate, including one still awaiting publication, must not
+            // displace a pre-existing pass. Retry once without such candidates.
+            let original_len = physical_filters.len();
+            physical_filters.retain(|filter| filter.schema().fields().len() == 1);
+            if physical_filters.len() != original_len {
+                return Self::new(
+                    read_format,
+                    codec,
+                    pk_filters,
+                    pk_cache_exprs,
+                    filters,
+                    physical_filters,
+                    schema_version,
+                    parquet_metadata,
+                );
+            }
             if materialized_prefilter_count != 0
                 && within_prefilter_budget(
                     materialized_prefilter_count,
@@ -1382,7 +1403,7 @@ fn prefilter_column_names_for_entries(
             PrefilterEntryKind::Physical(idx) => {
                 let filter_ctx = &prefilter_ctx.physical_filters[idx];
                 if filter_ctx.leaf_binding().is_none() {
-                    prefilter_column_names.insert(filter_ctx.column_name().to_string());
+                    prefilter_column_names.extend(filter_ctx.column_names().map(str::to_string));
                 }
             }
             PrefilterEntryKind::PkGroup => {
@@ -1675,7 +1696,7 @@ fn eval_entry_mask(
                     // evaluated is a miss for this pass, not a scan error.
                     debug!(
                         "Ignored dynamic prefilter snapshot of {} that failed to evaluate: {}, file: {}",
-                        filter_ctx.column_name(),
+                        filter_ctx.column_names().collect::<Vec<_>>().join(", "),
                         error,
                         file_path
                     );
@@ -1799,7 +1820,7 @@ fn eval_simple_filter_mask_with_reuse(
     result
 }
 
-/// Evaluates a physical prefilter expression against the single filter column of `batch`.
+/// Evaluates a physical prefilter expression against the filter columns of `batch`.
 ///
 /// `NULL` results count as filtered out. This is safe because the published predicate is
 /// already a necessary condition for the enclosing operation; legacy consumer-side NULL
@@ -1831,30 +1852,52 @@ fn evaluate_physical_mask_with_reuse(
     let is_remainder = filter_ctx
         .leaf_binding()
         .is_some_and(JsonFilterBinding::is_remainder);
-    let Some(column) = filter_column_array(
-        batch,
-        filter_ctx.column_name(),
-        filter_ctx.leaf_binding(),
-        remainder_reuse,
-        file_path,
-    )?
-    else {
-        if is_remainder {
-            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+    let columns = if filter_ctx.is_dynamic() {
+        // A dynamic expression is rebound to the schema of all its declared columns.
+        // Look each column up by name so the batch's column order does not matter; a
+        // missing column fails here and the caller keeps every row.
+        let mut columns = Vec::with_capacity(filter_ctx.schema().fields().len());
+        for field in filter_ctx.schema().fields() {
+            let Some(column) = batch.column_by_name(field.name()) else {
+                return UnexpectedSnafu {
+                    reason: format!(
+                        "Prefilter physical column '{}' not found in batch for file {}",
+                        field.name(),
+                        file_path
+                    ),
+                }
+                .fail();
+            };
+            columns.push(Arc::clone(column));
         }
-        return UnexpectedSnafu {
-            reason: format!(
-                "Prefilter physical column '{}' (id {}) not found in batch for file {}",
-                filter_ctx.column_name(),
-                filter_ctx.column_id(),
-                file_path
-            ),
-        }
-        .fail();
+        columns
+    } else {
+        let Some(column) = filter_column_array(
+            batch,
+            filter_ctx.column_name(),
+            filter_ctx.leaf_binding(),
+            remainder_reuse,
+            file_path,
+        )?
+        else {
+            if is_remainder {
+                return Ok(BooleanBuffer::new_set(batch.num_rows()));
+            }
+            return UnexpectedSnafu {
+                reason: format!(
+                    "Prefilter physical column '{}' (id {}) not found in batch for file {}",
+                    filter_ctx.column_name(),
+                    filter_ctx.column_id(),
+                    file_path
+                ),
+            }
+            .fail();
+        };
+        vec![column]
     };
 
-    let record_batch = RecordBatch::try_new(filter_ctx.schema().clone(), vec![column])
-        .context(NewRecordBatchSnafu)?;
+    let record_batch =
+        RecordBatch::try_new(filter_ctx.schema().clone(), columns).context(NewRecordBatchSnafu)?;
     let evaluated = filter
         .evaluate(&record_batch)
         .and_then(|value| value.into_array(record_batch.num_rows()));
@@ -3015,6 +3058,80 @@ mod tests {
             None,
         );
         assert!(disabled_plan.prefilter_builder.is_none());
+    }
+
+    /// The prefilter budget counts every column a dynamic filter declares, not just the
+    /// first one.
+    #[test]
+    fn test_prefilter_budget_counts_all_dynamic_columns() {
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::ColumnMetadata;
+
+        let mut builder = RegionMetadataBuilder::from_existing(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        for index in 1..=2_u32 {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    format!("field_{index}"),
+                    ConcreteDataType::uint64_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 3 + index,
+            });
+        }
+        let metadata: RegionMetadataRef = Arc::new(builder.build().unwrap());
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(
+                metadata
+                    .column_metadatas
+                    .iter()
+                    .map(|column| column.column_id),
+            ),
+            None,
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+
+        let dynamic_filter = |columns: &[&str]| {
+            let children: Vec<Arc<dyn PhysicalExpr>> = columns
+                .iter()
+                .map(|name| Arc::new(Column::new(name, 0)) as Arc<dyn PhysicalExpr>)
+                .collect();
+            let handle = Arc::new(DynamicFilterPhysicalExpr::new(children, physical_lit(true)));
+            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap()
+        };
+
+        // The three fields and the time index count 4 of the 7 roots, which exceeds the
+        // prefilter budget. Counting only the first column of the two-column filter would
+        // see 3 of 7 and admit the pass.
+        let physical_filters = vec![
+            dynamic_filter(&["field_0", "field_1"]),
+            dynamic_filter(&["field_2"]),
+            dynamic_filter(&["ts"]),
+        ];
+        assert_eq!(2, physical_filters[0].schema().fields().len());
+        let plan = PrefilterContextBuilder::new(
+            &read_format,
+            &codec,
+            None,
+            None,
+            Vec::new(),
+            physical_filters,
+            metadata.schema_version,
+            &stats_metadata(&[vec![1]], None),
+        );
+        let plan = plan.expect("keep the original single-column filters");
+        assert_eq!(2, plan.physical_filters.len());
+        assert!(
+            plan.physical_filters
+                .iter()
+                .all(|filter| filter.schema().fields().len() == 1)
+        );
     }
 
     #[test]
