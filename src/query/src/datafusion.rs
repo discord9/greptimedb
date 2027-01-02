@@ -2036,7 +2036,8 @@ impl QueryExecutor for DatafusionQueryEngine {
                             exec_cost,
                         );
                     }
-                });
+                })
+                .with_history(&query_ctx, plan);
                 Ok(maybe_attach_region_watermark_metrics(
                     Box::pin(stream),
                     plan.clone(),
@@ -2079,7 +2080,8 @@ impl QueryExecutor for DatafusionQueryEngine {
                             exec_cost
                         );
                     }
-                });
+                })
+                .with_history(&query_ctx, plan);
                 Ok(maybe_attach_region_watermark_metrics(
                     Box::pin(stream),
                     plan.clone(),

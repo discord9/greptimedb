@@ -228,14 +228,25 @@ lazy_static! {
 pub struct OnDone<F> {
     stream: SendableRecordBatchStream,
     callback: Option<F>,
+    history: Option<ExecutionHistory>,
 }
 
 impl<F> OnDone<F> {
+    pub(crate) fn with_history(
+        mut self,
+        ctx: &QueryContextRef,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Self {
+        self.history = ExecutionHistory::start(ctx, plan);
+        self
+    }
+
     /// Attaches a `callback` to invoke once the `stream` is terminated.
     pub fn new(stream: SendableRecordBatchStream, callback: F) -> Self {
         Self {
             stream,
             callback: Some(callback),
+            history: None,
         }
     }
 }
@@ -263,10 +274,20 @@ impl<F: FnOnce() + Unpin> Stream for OnDone<F> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
-            Some(rb) => Poll::Ready(Some(rb)),
+            Some(rb) => {
+                if rb.is_err()
+                    && let Some(history) = self.history.take()
+                {
+                    history.finish("error", None);
+                }
+                Poll::Ready(Some(rb))
+            }
             None => {
                 if let Some(callback) = self.callback.take() {
                     callback();
+                }
+                if let Some(history) = self.history.take() {
+                    history.finish("eof", self.stream.metrics());
                 }
                 Poll::Ready(None)
             }
@@ -782,5 +803,93 @@ mod tests {
                 watermark: None,
             }]
         );
+    }
+}
+
+// Experimental local trace: only retain numeric counters, never formatted plans or SQL.
+struct ExecutionHistory {
+    sender: &'static std::sync::mpsc::SyncSender<HistoryRow>,
+    row: Option<HistoryRow>,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryRow {
+    query_id: String,
+    region_id: Option<u64>,
+    output_partitions: usize,
+    scanner_budget: Option<usize>,
+    status: &'static str,
+    operators: Vec<(String, usize, Vec<(String, usize)>)>,
+}
+
+impl ExecutionHistory {
+    fn start(ctx: &QueryContextRef, plan: &Arc<dyn ExecutionPlan>) -> Option<Self> {
+        static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<HistoryRow>>> =
+            std::sync::OnceLock::new();
+        let sender = WRITER
+            .get_or_init(|| {
+                let path = std::env::var_os("GREPTIME_POC_HISTORY_JSONL")?;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<HistoryRow>(1024);
+                std::thread::Builder::new()
+                    .name("history-jsonl".into())
+                    .spawn(move || {
+                        use std::io::Write;
+                        let Ok(mut file) = std::fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(path)
+                        else {
+                            warn!("Cannot create new history file");
+                            return;
+                        };
+                        for row in rx {
+                            let Ok(mut line) = serde_json::to_vec(&row) else {
+                                continue;
+                            };
+                            line.push(b'\n');
+                            if file.write_all(&line).is_err() {
+                                warn!("History write failed");
+                                break;
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(tx)
+            })
+            .as_ref()?;
+        let scan = crate::optimizer::parallelize_scan::single_input_region_scan(plan);
+        Some(Self {
+            sender,
+            row: Some(HistoryRow {
+                query_id: ctx.remote_query_id_value()?.to_string(),
+                region_id: scan.and_then(|s| s.query_load_region_id()),
+                output_partitions: plan.properties().output_partitioning().partition_count(),
+                scanner_budget: scan.map(|s| s.scanner_target_partitions()),
+                status: "dropped",
+                operators: Vec::new(),
+            }),
+        })
+    }
+
+    fn finish(mut self, status: &'static str, metrics: Option<RecordBatchMetrics>) {
+        if let Some(row) = &mut self.row {
+            row.status = status;
+            if let Some(metrics) = metrics {
+                row.region_id = metrics.query_load_region_id.or(row.region_id);
+                row.operators = metrics
+                    .plan_metrics
+                    .into_iter()
+                    .map(|p| (p.plan_name, p.level, p.metrics))
+                    .collect();
+            }
+        }
+    }
+}
+
+impl Drop for ExecutionHistory {
+    fn drop(&mut self) {
+        if let Some(row) = self.row.take() {
+            let _ = self.sender.try_send(row);
+        }
     }
 }
