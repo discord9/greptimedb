@@ -815,8 +815,10 @@ struct ExecutionHistory {
 #[derive(serde::Serialize)]
 struct HistoryRow {
     query_id: String,
+    started_at_ms: u128,
     region_id: Option<u64>,
     output_partitions: usize,
+    scan_partitions: Option<usize>,
     scanner_budget: Option<usize>,
     status: &'static str,
     operators: Vec<(String, usize, Vec<(String, usize)>)>,
@@ -857,12 +859,30 @@ impl ExecutionHistory {
                 Some(tx)
             })
             .as_ref()?;
-        let scan = crate::optimizer::parallelize_scan::single_input_region_scan(plan);
+        // Follow unary operators even through repartitions and scalar aggregates.
+        // Never attribute one branch of a join to the entire plan.
+        let mut node = plan;
+        let scan = loop {
+            if let Some(scan) = node.downcast_ref::<table::table::scan::RegionScanExec>() {
+                break Some(scan);
+            }
+            let children = node.children();
+            if children.len() != 1 {
+                break None;
+            }
+            node = children[0];
+        };
         Some(Self {
             sender,
             row: Some(HistoryRow {
                 query_id: ctx.remote_query_id_value()?.to_string(),
-                region_id: scan.and_then(|s| s.query_load_region_id()),
+                started_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis(),
+                region_id: scan.map(|s| s.scanner_metadata().region_id.as_u64()),
+                scan_partitions: scan
+                    .map(|s| s.properties().output_partitioning().partition_count()),
                 output_partitions: plan.properties().output_partitioning().partition_count(),
                 scanner_budget: scan.map(|s| s.scanner_target_partitions()),
                 status: "dropped",
